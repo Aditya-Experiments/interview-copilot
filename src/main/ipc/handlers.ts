@@ -706,8 +706,11 @@ export function initializeIpcHandlers(
 
   ipcMain.handle('minimize-window', () => windowController?.getOverlayWindow()?.minimize())
   ipcMain.handle('close-window', () => windowController?.getOverlayWindow()?.close())
+  ipcMain.handle('set-click-through-mode', (_event, enabled: boolean) => {
+    return windowController?.setClickThrough(Boolean(enabled)) ?? Boolean(enabled)
+  })
   ipcMain.handle('set-ignore-mouse-events', (_event, ignore: boolean, forward?: boolean) => {
-    windowController?.setClickThrough(Boolean(ignore), forward ?? true)
+    windowController?.setMousePassthrough(Boolean(ignore), forward ?? true)
     return true
   })
   ipcMain.handle('open-dashboard', (_event, tab?: string) => {

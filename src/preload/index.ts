@@ -72,6 +72,8 @@ const api = {
     ipcRenderer.invoke('set-window-opacity', value),
   minimizeWindow: (): Promise<void> => ipcRenderer.invoke('minimize-window'),
   closeWindow: (): Promise<void> => ipcRenderer.invoke('close-window'),
+  setClickThroughMode: (enabled: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('set-click-through-mode', enabled),
   setIgnoreMouseEvents: (ignore: boolean, forward?: boolean): Promise<boolean> =>
     ipcRenderer.invoke('set-ignore-mouse-events', ignore, forward),
   openDashboard: (tab?: string): Promise<boolean> => ipcRenderer.invoke('open-dashboard', tab),

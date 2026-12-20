@@ -21,6 +21,7 @@ export default defineConfig({
       minify: 'esbuild',
       cssMinify: true,
       target: 'esnext',
+      chunkSizeWarningLimit: 800,
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),

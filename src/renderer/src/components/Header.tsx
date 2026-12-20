@@ -29,6 +29,12 @@ export function Header(): React.JSX.Element {
 
   const isAlwaysOnTop = settings.alwaysOnTop
 
+  const handleToggleClickThrough = async (): Promise<void> => {
+    const next = !isClickThrough
+    toggleClickThrough()
+    await window.api.setClickThroughMode(next)
+  }
+
   const toggleAlwaysOnTop = async (): Promise<void> => {
     const newValue = !isAlwaysOnTop
     await window.api.setAlwaysOnTop(newValue)
@@ -63,7 +69,7 @@ export function Header(): React.JSX.Element {
         </button>
 
         <button
-          onClick={toggleClickThrough}
+          onClick={handleToggleClickThrough}
           className={`p-1.5 rounded transition-all flex items-center justify-center ${
             isClickThrough
               ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm'

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { AnswerPanel } from './components/AnswerPanel'
 import { DevLogsModal } from './components/DevLogsModal'
 import { Header } from './components/Header'
@@ -11,9 +11,10 @@ import { useInterviewEvents } from './hooks/useInterviewEvents'
 import { useInterviewStore } from './store/interviewStore'
 
 function App(): React.JSX.Element {
-  const { setShowSettings, settings, showHistory, setShowHistory, isClickThrough } =
+  const { setShowSettings, settings, showSettings, showDevLogs, showHistory, setShowHistory, isClickThrough } =
     useInterviewStore()
   const { isCapturing, startInterview, stopInterview, captureAndAnalyzeScreenshot } = useInterview()
+  const lastIgnoredRef = useRef<boolean | null>(null)
 
   useInterviewEvents({
     onToggleCapture: () => {
@@ -41,14 +42,25 @@ function App(): React.JSX.Element {
   }, [settings.windowOpacity])
 
   useEffect(() => {
-    if (!isClickThrough) {
-      window.api.setIgnoreMouseEvents(false)
+    const setTransientIgnore = (ignore: boolean): void => {
+      if (lastIgnoredRef.current === ignore) return
+      lastIgnoredRef.current = ignore
+      window.api.setIgnoreMouseEvents(ignore, true)
+    }
+
+    // Normal mode or open modal: always keep window interactive
+    if (!isClickThrough || showSettings || showDevLogs) {
+      setTransientIgnore(false)
       return
     }
-    window.api.setIgnoreMouseEvents(true, true)
+
+    // Default to passing clicks through to underlying desktop/browser windows
+    setTransientIgnore(true)
 
     const handleMouseMove = (e: MouseEvent): void => {
-      const target = e.target as HTMLElement | null
+      // Probe topmost element under cursor even while <main> has pointer-events-none
+      const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null
+      const target = el || (e.target as HTMLElement | null)
       const isInteractive = Boolean(
         target?.closest('[data-interactive="true"]') ||
           target?.closest('header') ||
@@ -57,15 +69,20 @@ function App(): React.JSX.Element {
           target?.closest('select') ||
           target?.closest('.modal-container')
       )
-      window.api.setIgnoreMouseEvents(!isInteractive, true)
+      setTransientIgnore(!isInteractive)
+    }
+
+    const handleMouseLeave = (): void => {
+      setTransientIgnore(true)
     }
 
     window.addEventListener('mousemove', handleMouseMove)
+    document.addEventListener('mouseleave', handleMouseLeave)
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
-      window.api.setIgnoreMouseEvents(false)
+      document.removeEventListener('mouseleave', handleMouseLeave)
     }
-  }, [isClickThrough])
+  }, [isClickThrough, showSettings, showDevLogs])
 
   return (
     <div className="flex flex-col h-screen bg-dark-950 text-dark-100 overflow-hidden">

@@ -253,8 +253,8 @@ export function SettingsForm({
   }
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="space-y-4 overflow-y-auto custom-scrollbar flex-1 p-5">
+    <div className="flex flex-col flex-1 h-full min-h-0 overflow-hidden">
+      <div className="space-y-4 overflow-y-auto custom-scrollbar flex-1 min-h-0 p-5">
         {securityWarning && (
           <div className="p-3 rounded-lg bg-amber-950/50 border border-amber-600/40 flex items-start gap-2.5">
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
@@ -647,7 +647,7 @@ export function SettingsForm({
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between px-5 py-3.5 border-t border-dark-700 bg-dark-900">
+      <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-t border-dark-700 bg-dark-900">
         <div className="flex items-center gap-2 text-xs">
           {saveStatus === 'error' && (
             <span className="flex items-center gap-1.5 text-red-400">
@@ -695,8 +695,8 @@ export function SettingsModal(): React.JSX.Element | null {
       data-interactive="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm modal-container"
     >
-      <div className="w-full max-w-2xl mx-4 bg-dark-900 rounded-xl border border-dark-700 shadow-2xl flex flex-col max-h-[90vh]">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-dark-700">
+      <div className="w-full max-w-2xl mx-4 bg-dark-900 rounded-xl border border-dark-700 shadow-2xl flex flex-col h-[90vh] max-h-[90vh] overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-dark-700">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600">
               <Mic className="h-4 w-4 text-white" />
@@ -719,7 +719,7 @@ export function SettingsModal(): React.JSX.Element | null {
           </button>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <SettingsForm
             initialSettings={settings}
             securityWarning={securityWarning}

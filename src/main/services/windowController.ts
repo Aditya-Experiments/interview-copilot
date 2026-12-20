@@ -230,14 +230,25 @@ export class WindowController {
     return clamped
   }
 
-  public setClickThrough(ignore: boolean, forward = true): boolean {
-    this._isClickThrough = ignore
+  public setClickThrough(enabled: boolean): boolean {
+    this._isClickThrough = enabled
     const win = this.getOverlayWindow()
     if (win) {
+      win.setIgnoreMouseEvents(enabled, { forward: true })
+    }
+    this.broadcast('click-through-changed', enabled)
+    return enabled
+  }
+
+  /**
+   * Transient hit-test toggle while hovering interactive controls (header, buttons, modals).
+   * Never mutates logical _isClickThrough state or broadcasts click-through-changed.
+   */
+  public setMousePassthrough(ignore: boolean, forward = true): void {
+    const win = this.getOverlayWindow()
+    if (win && !this._isStealthHidden) {
       win.setIgnoreMouseEvents(ignore, { forward })
     }
-    this.broadcast('click-through-changed', ignore)
-    return ignore
   }
 
   public toggleStealthVisibility(): boolean {

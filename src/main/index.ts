@@ -162,7 +162,7 @@ app.whenReady().then(() => {
     },
     toggleClickThrough: () => {
       if (!windowController) return
-      windowController.setClickThrough(!windowController.isClickThrough(), true)
+      windowController.setClickThrough(!windowController.isClickThrough())
     },
     toggleCapture: () => {
       windowController?.getOverlayWindow()?.webContents.send('trigger-toggle-capture')
