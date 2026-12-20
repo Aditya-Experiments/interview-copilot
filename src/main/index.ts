@@ -75,10 +75,8 @@ app.whenReady().then(() => {
     }
   })
 
-  // Apply Dock icon preference on macOS
-  if (initial.hideDockIcon) {
-    windowController.applyDockVisibility(true)
-  }
+  // Apply Dock / Taskbar icon preference (stored in WindowController before windows are created)
+  windowController.applyDockVisibility(Boolean(initial.hideDockIcon))
 
   // Grant microphone & display-capture permissions
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {

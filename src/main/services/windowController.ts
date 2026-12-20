@@ -29,6 +29,7 @@ export class WindowController {
   private _isQuitting = false
   private _isCapturing = false
   private _hideDashboardFromCapture = true
+  private _hideDockIcon = false
 
   private pendingRegionPayload: { imageData: string; displayId: string; scaleFactor: number } | null =
     null
@@ -137,7 +138,7 @@ export class WindowController {
       frame: false,
       transparent: false,
       alwaysOnTop: false,
-      skipTaskbar: false,
+      skipTaskbar: process.platform === 'win32' ? this._hideDockIcon : false,
       resizable: true,
       icon: appIcon,
       webPreferences: {
@@ -151,7 +152,7 @@ export class WindowController {
     this.overlayWindow = win
     this.applyOverlayLayering(win, alwaysOnTop)
     if (process.platform === 'win32') {
-      win.setSkipTaskbar(false)
+      win.setSkipTaskbar(this._hideDockIcon)
     }
     win.setContentProtection(true)
     win.setOpacity(this._savedOpacity)
@@ -160,6 +161,9 @@ export class WindowController {
       if (process.platform === 'win32' && !appIcon.isEmpty()) {
         win.setIcon(appIcon)
       }
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._hideDockIcon)
+      }
       win.showInactive()
       win.setContentProtection(true)
     })
@@ -167,10 +171,16 @@ export class WindowController {
     // Re-apply DWM content protection & topmost tier after Win32 restore/show/focus
     win.on('show', () => {
       win.setContentProtection(true)
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._isStealthHidden ? true : this._hideDockIcon)
+      }
       if (this._alwaysOnTop) this.applyOverlayLayering(win, true)
     })
     win.on('restore', () => {
       win.setContentProtection(true)
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._isStealthHidden ? true : this._hideDockIcon)
+      }
       if (this._alwaysOnTop) this.applyOverlayLayering(win, true)
     })
     win.on('focus', () => {
@@ -212,6 +222,9 @@ export class WindowController {
     const win = this.getOverlayWindow()
     if (win) {
       win.setContentProtection(true)
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._isStealthHidden ? true : this._hideDockIcon)
+      }
       if (this._alwaysOnTop) {
         this.applyOverlayLayering(win, true)
       }
@@ -220,6 +233,9 @@ export class WindowController {
     const dash = this.getDashboardWindow()
     if (dash) {
       dash.setContentProtection(this._hideDashboardFromCapture)
+      if (process.platform === 'win32') {
+        dash.setSkipTaskbar(this._hideDockIcon)
+      }
     }
   }
 
@@ -290,10 +306,18 @@ export class WindowController {
       if (win.isFocused()) win.blur()
       win.setOpacity(0)
       win.setIgnoreMouseEvents(true, { forward: true })
+      if (process.platform === 'win32') {
+        // On Windows, hide() + setSkipTaskbar(true) removes the overlay from both taskbar and Alt+Tab
+        win.setSkipTaskbar(true)
+        win.hide()
+      }
       // Panic-hide Dashboard too so one hotkey clears everything from screen
       this.hideDashboard()
     } else {
       this._isStealthHidden = false
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._hideDockIcon)
+      }
       if (!win.isVisible()) win.showInactive()
       this.applyOverlayLayering(win, this._alwaysOnTop)
       win.setContentProtection(true)
@@ -310,6 +334,12 @@ export class WindowController {
     if (win) {
       if (delta > 0 && this._isStealthHidden) {
         this._isStealthHidden = false
+        if (process.platform === 'win32') {
+          win.setSkipTaskbar(this._hideDockIcon)
+        }
+        if (!win.isVisible()) win.showInactive()
+        this.applyOverlayLayering(win, this._alwaysOnTop)
+        win.setContentProtection(true)
         win.setIgnoreMouseEvents(this._isClickThrough, { forward: true })
       }
       if (!this._isStealthHidden) {
@@ -323,6 +353,9 @@ export class WindowController {
     const existing = this.getDashboardWindow()
     if (existing) {
       existing.setContentProtection(this._hideDashboardFromCapture)
+      if (process.platform === 'win32') {
+        existing.setSkipTaskbar(this._hideDockIcon)
+      }
       if (existing.isMinimized()) existing.restore()
       existing.show()
       existing.focus()
@@ -337,6 +370,7 @@ export class WindowController {
       minWidth: 820,
       minHeight: 560,
       show: false,
+      skipTaskbar: process.platform === 'win32' ? this._hideDockIcon : false,
       title: 'Interview Copilot — Dashboard',
       backgroundColor: '#020617',
       icon: appIcon,
@@ -351,9 +385,22 @@ export class WindowController {
     this.dashboardWindow = win
     // Protect Dashboard from Zoom/Meet/Teams screen capture by default
     win.setContentProtection(this._hideDashboardFromCapture)
+    if (process.platform === 'win32') {
+      win.setSkipTaskbar(this._hideDockIcon)
+    }
 
-    win.on('show', () => win.setContentProtection(this._hideDashboardFromCapture))
-    win.on('restore', () => win.setContentProtection(this._hideDashboardFromCapture))
+    win.on('show', () => {
+      win.setContentProtection(this._hideDashboardFromCapture)
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._hideDockIcon)
+      }
+    })
+    win.on('restore', () => {
+      win.setContentProtection(this._hideDashboardFromCapture)
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._hideDockIcon)
+      }
+    })
     win.on('focus', () => {
       if (process.platform === 'win32') {
         win.setContentProtection(this._hideDashboardFromCapture)
@@ -362,6 +409,9 @@ export class WindowController {
 
     win.once('ready-to-show', () => {
       win.setContentProtection(this._hideDashboardFromCapture)
+      if (process.platform === 'win32') {
+        win.setSkipTaskbar(this._hideDockIcon)
+      }
       win.show()
       if (initialTab) {
         win.webContents.send('dashboard-navigate', initialTab)
@@ -518,12 +568,14 @@ export class WindowController {
   }
 
   public applyDockVisibility(hide: boolean): void {
+    this._hideDockIcon = Boolean(hide)
     if (process.platform === 'darwin' && app.dock) {
-      if (hide) app.dock.hide()
+      if (this._hideDockIcon) app.dock.hide()
       else app.dock.show()
     } else if (process.platform === 'win32') {
-      // Windows equivalent of hiding Dock icon: hide overlay from taskbar (stays accessible in Tray)
-      this.getOverlayWindow()?.setSkipTaskbar(Boolean(hide))
+      // Windows equivalent of hiding Dock icon: hide both Overlay and Dashboard from taskbar (stays in Tray)
+      this.getOverlayWindow()?.setSkipTaskbar(this._isStealthHidden ? true : this._hideDockIcon)
+      this.getDashboardWindow()?.setSkipTaskbar(this._hideDockIcon)
     }
   }
 
