@@ -1,11 +1,9 @@
 import { useCallback } from 'react'
-import {
-  AnswerEntry,
-  AppSettings,
-  TranscriptEntry,
-  useInterviewStore
-} from '../store/interviewStore'
-import { AudioSource, useAudioCapture } from './useAudioCapture'
+import { AnswerEntry, AppSettings, AudioSourceMode, TranscriptEntry } from '../../../shared/types'
+import { useInterviewStore } from '../store/interviewStore'
+import { useAudioCapture } from './useAudioCapture'
+
+export type AudioSource = AudioSourceMode
 
 export interface UseInterviewReturn {
   isCapturing: boolean
@@ -18,11 +16,10 @@ export interface UseInterviewReturn {
   answers: AnswerEntry[]
   currentAnswer: string
   currentQuestion: string
-  currentQuestionCategory?: 'architecture_project' | 'behavioral' | 'coding' | 'conceptual' | 'unknown'
+  currentQuestionCategory?: AnswerEntry['category']
   settings: AppSettings
   error: string | null
   audioSource: AudioSource
-  isSessionActive: boolean
   autoScrollChat: boolean
   setAutoScrollChat: (enabled: boolean) => void
   toggleAutoScrollChat: () => void
@@ -30,13 +27,10 @@ export interface UseInterviewReturn {
   stopInterview: () => Promise<void>
   clearHistory: () => Promise<void>
   setAudioSource: (source: AudioSource) => void
-  captureAndAnalyzeScreenshot: () => Promise<void>
+  captureAndAnalyzeScreenshot: (forceMode?: 'region' | 'fullscreen') => Promise<void>
+  cancelScreenshotAnalysis: () => Promise<void>
 }
 
-/**
- * Hook for interview state and actions.
- * NOTE: IPC listeners are set up separately in useInterviewEvents (called from App.tsx)
- */
 export function useInterview(): UseInterviewReturn {
   const {
     isCapturing: storeCapturing,
@@ -52,7 +46,6 @@ export function useInterview(): UseInterviewReturn {
     currentQuestionCategory,
     settings,
     error,
-    isSessionActive,
     autoScrollChat,
     setAutoScrollChat,
     toggleAutoScrollChat,
@@ -71,21 +64,20 @@ export function useInterview(): UseInterviewReturn {
     setAudioSource
   } = useAudioCapture()
 
-  // Sync audio capture state with store
-  // This is handled in the component that calls startInterview
+  // Fix #2: Do NOT clear answers before capture succeeds, and properly handle failures
   const startInterview = useCallback(
     async (source?: AudioSource) => {
       setError(null)
-      clearAll()
+      const mode = source || settings.audioConfig?.mode || audioSource
       try {
-        await startAudioCapture(source || audioSource)
+        await startAudioCapture({ ...settings.audioConfig, mode })
         setCapturing(true)
       } catch (err) {
         setCapturing(false)
-        throw err
+        setError(err instanceof Error ? err.message : 'Failed to start capture')
       }
     },
-    [startAudioCapture, setError, clearAll, audioSource, setCapturing]
+    [startAudioCapture, setError, settings.audioConfig, audioSource, setCapturing]
   )
 
   const stopInterview = useCallback(async () => {
@@ -102,40 +94,57 @@ export function useInterview(): UseInterviewReturn {
     }
   }, [clearAll])
 
-  const captureAndAnalyzeScreenshot = useCallback(async () => {
-    try {
+  const captureAndAnalyzeScreenshot = useCallback(
+    async (forceMode?: 'region' | 'fullscreen') => {
+      const mode = forceMode || settings.screenshotMode || 'region'
       setError(null)
-      setProcessingScreenshot(true)
 
-      // Capture screenshot
-      const captureResult = await window.api.captureScreenshot()
-
-      if (!captureResult.success || !captureResult.imageData) {
-        throw new Error(captureResult.error || 'Failed to capture screenshot')
+      if (mode === 'region') {
+        const res = await window.api.startRegionScreenshot()
+        if (!res.success) {
+          setError(res.error || 'Failed to launch region selector')
+        }
+        return
       }
 
-      // Analyze screenshot
-      const analysisResult = await window.api.analyzeScreenshot(captureResult.imageData)
+      try {
+        setProcessingScreenshot(true)
+        const captureResult = await window.api.captureScreenshot()
+        if (!captureResult.success || !captureResult.imageData) {
+          throw new Error(captureResult.error || 'Failed to capture screenshot')
+        }
 
-      if (!analysisResult.success) {
-        throw new Error(analysisResult.error || 'Failed to analyze screenshot')
-      }
+        if (settings.showScreenPreview) {
+          await window.api.openScreenPreview({
+            imageData: captureResult.imageData,
+            timestamp: Date.now()
+          })
+          setProcessingScreenshot(false)
+          return
+        }
 
-      if (!analysisResult.isQuestion) {
-        setError(analysisResult.message || 'No interview question detected in the screenshot')
+        const analysisResult = await window.api.analyzeScreenshot(captureResult.imageData)
+        if (!analysisResult.success && analysisResult.error !== 'Analysis canceled') {
+          throw new Error(analysisResult.error || 'Failed to analyze screenshot')
+        }
+        if (analysisResult.success && !analysisResult.isQuestion) {
+          setError(analysisResult.message || 'No interview question detected in the screenshot')
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to process screenshot')
+      } finally {
+        setProcessingScreenshot(false)
       }
-      // If question is detected, the answer generation will be handled by event listeners
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to process screenshot'
-      setError(errorMessage)
-      console.error('Screenshot capture/analysis error:', err)
-    } finally {
-      setProcessingScreenshot(false)
-    }
-  }, [setError, setProcessingScreenshot])
+    },
+    [settings.screenshotMode, settings.showScreenPreview, setError, setProcessingScreenshot]
+  )
+
+  const cancelScreenshotAnalysis = useCallback(async () => {
+    await window.api.cancelVision()
+    setProcessingScreenshot(false)
+  }, [setProcessingScreenshot])
 
   return {
-    // State
     isCapturing: storeCapturing || audioCapturing,
     isGenerating,
     isSpeaking,
@@ -149,17 +158,15 @@ export function useInterview(): UseInterviewReturn {
     currentQuestionCategory,
     settings,
     error: error || audioError,
-    audioSource,
-    isSessionActive,
+    audioSource: settings.audioConfig?.mode || audioSource,
     autoScrollChat,
     setAutoScrollChat,
     toggleAutoScrollChat,
-
-    // Actions
     startInterview,
     stopInterview,
     clearHistory,
     setAudioSource,
-    captureAndAnalyzeScreenshot
+    captureAndAnalyzeScreenshot,
+    cancelScreenshotAnalysis
   }
 }

@@ -1,15 +1,17 @@
 import { useCallback, useRef, useState } from 'react'
+import { AudioConfig, AudioSourceMode, DEFAULT_AUDIO_CONFIG } from '../../../shared/types'
 import { AudioCaptureService } from '../services/audioCapture'
 
-export type AudioSource = 'microphone' | 'system'
+export type AudioSource = AudioSourceMode
 
 interface UseAudioCaptureReturn {
   isCapturing: boolean
   error: string | null
   audioSource: AudioSource
-  startCapture: (source?: AudioSource, sourceId?: string) => Promise<void>
+  startCapture: (overrideConfig?: Partial<AudioConfig>) => Promise<void>
   stopCapture: () => Promise<void>
   setAudioSource: (source: AudioSource) => void
+  setMute: (channel: 'mic' | 'system', muted: boolean) => void
 }
 
 export function useAudioCapture(): UseAudioCaptureReturn {
@@ -19,71 +21,52 @@ export function useAudioCapture(): UseAudioCaptureReturn {
   const audioServiceRef = useRef<AudioCaptureService | null>(null)
 
   const startCapture = useCallback(
-    async (source: AudioSource = audioSource, sourceId?: string) => {
+    async (overrideConfig?: Partial<AudioConfig>) => {
+      const mergedConfig: AudioConfig = {
+        ...DEFAULT_AUDIO_CONFIG,
+        mode: audioSource,
+        ...overrideConfig
+      }
+
       try {
         setError(null)
 
-        // Start backend capture service first
-        await window.api.startCapture()
-
-        // Create and start audio capture
-        audioServiceRef.current = new AudioCaptureService({
-          sampleRate: 16000,
-          channelCount: 1
-        })
-
-        if (source === 'system') {
-          // Get available audio sources
+        let targetSourceId = mergedConfig.systemSourceId
+        if ((mergedConfig.mode === 'system' || mergedConfig.mode === 'both') && !mergedConfig.useSystemPicker) {
           const sources = await window.api.getAudioSources()
-
           if (sources.length === 0) {
-            throw new Error('No audio sources available. Please share your screen first.')
+            throw new Error('No audio sources available. Check Screen Recording permissions.')
           }
-
-          // Use provided sourceId or find the best source
-          let targetSourceId = sourceId
-
-          if (!targetSourceId) {
-            // Try to find the entire screen source first
-            const screenSource = sources.find(
-              (s) =>
-                s.name.toLowerCase().includes('entire screen') ||
-                s.name.toLowerCase().includes('screen 1') ||
-                s.name.toLowerCase() === 'screen'
+          if (!targetSourceId || !sources.some((s) => s.id === targetSourceId)) {
+            const screenSource = sources.find((s) =>
+              /entire screen|screen 1|^screen$/i.test(s.name)
             )
-
-            if (screenSource) {
-              targetSourceId = screenSource.id
-            } else {
-              // Fall back to first available source
-              targetSourceId = sources[0].id
-            }
+            targetSourceId = screenSource?.id || sources[0].id
           }
-
-          console.log('Starting system audio capture with source:', targetSourceId)
-          await audioServiceRef.current.startSystemAudioCapture(targetSourceId)
-        } else {
-          console.log('Starting microphone capture')
-          await audioServiceRef.current.startMicrophoneCapture()
         }
 
+        // Start audio capture BEFORE backend session if possible — wait: backend STT must be ready first
+        await window.api.startCapture()
+
+        audioServiceRef.current = new AudioCaptureService()
+        await audioServiceRef.current.start(mergedConfig, targetSourceId)
         setIsCapturing(true)
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to start capture'
         setError(message)
-        console.error('Audio capture error:', err)
+        setIsCapturing(false)
 
-        // Clean up on error
         if (audioServiceRef.current) {
           await audioServiceRef.current.stop()
           audioServiceRef.current = null
         }
-
         try {
           await window.api.stopCapture()
         } catch {
-          // Ignore stop errors
+          // ignore cleanup errors
         }
+        // IMPORTANT: Rethrow so caller knows capture failed and doesn't flip storeCapturing to true!
+        throw new Error(message)
       }
     },
     [audioSource]
@@ -91,22 +74,21 @@ export function useAudioCapture(): UseAudioCaptureReturn {
 
   const stopCapture = useCallback(async () => {
     try {
-      // Stop audio capture
       if (audioServiceRef.current) {
         await audioServiceRef.current.stop()
         audioServiceRef.current = null
       }
-
-      // Stop backend service
       await window.api.stopCapture()
-
       setIsCapturing(false)
       setError(null)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to stop capture'
       setError(message)
-      console.error('Stop capture error:', err)
     }
+  }, [])
+
+  const setMute = useCallback((channel: 'mic' | 'system', muted: boolean) => {
+    audioServiceRef.current?.setMute(channel, muted)
   }, [])
 
   return {
@@ -115,6 +97,7 @@ export function useAudioCapture(): UseAudioCaptureReturn {
     audioSource,
     startCapture,
     stopCapture,
-    setAudioSource
+    setAudioSource,
+    setMute
   }
 }

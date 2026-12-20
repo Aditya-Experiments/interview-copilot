@@ -1,7 +1,7 @@
 import { app } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
-import { AnswerEntry } from '../../preload/index'
+import { AnswerEntry } from '../../shared/types'
 
 const MAX_HISTORY_LENGTH = 100
 

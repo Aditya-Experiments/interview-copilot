@@ -1,4 +1,17 @@
-import { Ghost, History, MessageSquare, Mic, Minus, MousePointer, Pin, PinOff, Settings, Terminal, X } from 'lucide-react'
+import {
+  Ghost,
+  History,
+  LayoutDashboard,
+  MessageSquare,
+  Mic,
+  Minus,
+  MousePointer,
+  Pin,
+  PinOff,
+  Settings,
+  Terminal,
+  X
+} from 'lucide-react'
 import { useInterviewStore } from '../store/interviewStore'
 
 export function Header(): React.JSX.Element {
@@ -15,14 +28,6 @@ export function Header(): React.JSX.Element {
   } = useInterviewStore()
 
   const isAlwaysOnTop = settings.alwaysOnTop
-
-  const handleMinimize = (): void => {
-    window.api.minimizeWindow()
-  }
-
-  const handleClose = (): void => {
-    window.api.closeWindow()
-  }
 
   const toggleAlwaysOnTop = async (): Promise<void> => {
     const newValue = !isAlwaysOnTop
@@ -43,13 +48,20 @@ export function Header(): React.JSX.Element {
         {isClickThrough && (
           <span className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 animate-pulse">
             <Ghost size={10} />
-            <span>Click-Through</span>
+            <span>Ghost</span>
           </span>
         )}
       </div>
 
       <div className="flex items-center gap-1 app-no-drag">
-        {/* Click-through / untouchable mode toggle */}
+        <button
+          onClick={() => window.api.openDashboard()}
+          className="p-1.5 rounded hover:bg-dark-700 transition-colors text-dark-400 hover:text-blue-400"
+          title="Open Dashboard (Knowledge Base, Mock Practice, Sessions, Permissions)"
+        >
+          <LayoutDashboard size={14} />
+        </button>
+
         <button
           onClick={toggleClickThrough}
           className={`p-1.5 rounded transition-all flex items-center justify-center ${
@@ -57,16 +69,11 @@ export function Header(): React.JSX.Element {
               ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm'
               : 'text-dark-400 hover:text-dark-200 hover:bg-dark-800'
           }`}
-          title={
-            isClickThrough
-              ? 'Click-Through Active: Answer & Transcript are untouchable (clicks pass through to desktop/browser). Click to disable.'
-              : 'Click-Through Mode: Make Answer & Transcript untouchable so you can click desktop/browser buttons through them.'
-          }
+          title={isClickThrough ? 'Disable Click-Through Mode' : 'Enable Click-Through Mode'}
         >
           {isClickThrough ? <Ghost size={14} className="text-amber-400" /> : <MousePointer size={14} />}
         </button>
 
-        {/* Developer mode live logs toggle */}
         <button
           onClick={() => setShowDevLogs(!showDevLogs)}
           className={`p-1.5 rounded transition-all flex items-center justify-center ${
@@ -74,7 +81,7 @@ export function Header(): React.JSX.Element {
               ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm'
               : 'text-dark-400 hover:text-emerald-400 hover:bg-dark-800'
           }`}
-          title={showDevLogs ? 'Hide Developer Logs' : 'Developer Mode: Open Live App Logs'}
+          title={showDevLogs ? 'Hide Developer Logs' : 'Developer Logs'}
         >
           <Terminal size={14} />
         </button>
@@ -84,7 +91,7 @@ export function Header(): React.JSX.Element {
           className={`p-1.5 rounded hover:bg-dark-700 transition-colors ${
             showHistory ? 'text-blue-400' : 'text-dark-400'
           } hover:text-blue-400`}
-          title={showHistory ? 'Back to interview session' : 'Show history'}
+          title={showHistory ? 'Back to interview session' : 'Quick history'}
         >
           {showHistory ? <MessageSquare size={14} /> : <History size={14} />}
         </button>
@@ -102,13 +109,13 @@ export function Header(): React.JSX.Element {
         <button
           onClick={() => setShowSettings(true)}
           className="p-1.5 rounded hover:bg-dark-700 transition-colors text-dark-400 hover:text-dark-200"
-          title="Settings"
+          title="Quick Settings"
         >
           <Settings size={14} />
         </button>
 
         <button
-          onClick={handleMinimize}
+          onClick={() => window.api.minimizeWindow()}
           className="p-1.5 rounded hover:bg-dark-700 transition-colors text-dark-400 hover:text-dark-200"
           title="Minimize"
         >
@@ -116,7 +123,7 @@ export function Header(): React.JSX.Element {
         </button>
 
         <button
-          onClick={handleClose}
+          onClick={() => window.api.closeWindow()}
           className="p-1.5 rounded hover:bg-red-500/20 transition-colors text-dark-400 hover:text-red-400"
           title="Close"
         >

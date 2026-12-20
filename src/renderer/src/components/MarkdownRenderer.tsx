@@ -1,7 +1,7 @@
+import 'katex/dist/katex.min.css'
 import React from 'react'
 import ReactMarkdown from 'react-markdown'
 import { PrismLight as SyntaxHighlighter } from 'react-syntax-highlighter'
-import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash'
 import c from 'react-syntax-highlighter/dist/esm/languages/prism/c'
 import cpp from 'react-syntax-highlighter/dist/esm/languages/prism/cpp'
@@ -18,6 +18,11 @@ import python from 'react-syntax-highlighter/dist/esm/languages/prism/python'
 import sql from 'react-syntax-highlighter/dist/esm/languages/prism/sql'
 import ts from 'react-syntax-highlighter/dist/esm/languages/prism/typescript'
 import tsx from 'react-syntax-highlighter/dist/esm/languages/prism/tsx'
+import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism'
+import rehypeKatex from 'rehype-katex'
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
 
 SyntaxHighlighter.registerLanguage('javascript', js)
 SyntaxHighlighter.registerLanguage('js', js)
@@ -43,17 +48,46 @@ SyntaxHighlighter.registerLanguage('css', css)
 SyntaxHighlighter.registerLanguage('markdown', markdown)
 SyntaxHighlighter.registerLanguage('md', markdown)
 
-/**
- * Ensures that paragraphs are separated by a double newline so markdown renders
- * distinct paragraphs with a blank line between them, even if the source only had a single newline.
- */
+// Allow KaTeX class/style/mathml attributes through sanitization while keeping XSS blocked
+const sanitizeSchema = {
+  ...defaultSchema,
+  tagNames: [
+    ...(defaultSchema.tagNames || []),
+    'math',
+    'semantics',
+    'mrow',
+    'mi',
+    'mo',
+    'mn',
+    'msup',
+    'msub',
+    'mfrac',
+    'msqrt',
+    'mroot',
+    'mtable',
+    'mtr',
+    'mtd',
+    'mtext',
+    'mspace',
+    'annotation'
+  ],
+  attributes: {
+    ...defaultSchema.attributes,
+    '*': [...(defaultSchema.attributes?.['*'] || []), 'className', 'ariaHidden'],
+    span: [...(defaultSchema.attributes?.span || []), 'style'],
+    div: [...(defaultSchema.attributes?.div || []), 'style'],
+    annotation: ['encoding'],
+    code: [['className', /^language-[\w+-]+$/]]
+  }
+}
+
 export function ensureParagraphSeparation(content: string): string {
   if (!content) return ''
-  const parts = content.split(/(```[\s\S]*?```)/g)
+  const parts = content.split(/(```[\s\S]*?```|\$\$[\s\S]*?\$\$)/g)
   return parts
     .map((part) => {
-      if (part.startsWith('```')) return part
-      return part.replace(/([^\n])\n([^\n#\-*>\d\s])/g, '$1\n\n$2')
+      if (part.startsWith('```') || part.startsWith('$$')) return part
+      return part.replace(/([^\n|])\n([^\n#\-*>\d\s|])/g, '$1\n\n$2')
     })
     .join('')
 }
@@ -82,8 +116,9 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps): React.JSX.
   return (
     <div className="markdown-content">
       <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex, [rehypeSanitize, sanitizeSchema]]}
         components={{
-          // Headings
           h1: ({ ...props }) => (
             <h1 className="text-xl font-bold text-dark-100 mt-4 mb-2 first:mt-0" {...props} />
           ),
@@ -96,28 +131,23 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps): React.JSX.
           h4: ({ ...props }) => (
             <h4 className="text-sm font-semibold text-dark-200 mt-2 mb-1 first:mt-0" {...props} />
           ),
-          h5: ({ ...props }) => (
-            <h5 className="text-sm font-medium text-dark-200 mt-2 mb-1 first:mt-0" {...props} />
-          ),
-          h6: ({ ...props }) => (
-            <h6 className="text-xs font-medium text-dark-300 mt-2 mb-1 first:mt-0" {...props} />
-          ),
-          // Paragraphs
           p: ({ children, ...props }) => {
             const rawText = extractTextFromReactNode(children).trim()
-            const isSignature = /^(?:—\s*by|by)\s+(groq|chatgpt|openai|gemini)/i.test(rawText)
+            const isSignature = /^(?:—\s*by)\s+(groq|chatgpt|openai|gemini|custom)$/i.test(rawText)
 
             if (isSignature) {
               const engineColor = /groq/i.test(rawText)
                 ? 'bg-amber-400'
                 : /chatgpt|openai/i.test(rawText)
                   ? 'bg-emerald-400'
-                  : 'bg-blue-400'
+                  : /custom/i.test(rawText)
+                    ? 'bg-purple-400'
+                    : 'bg-blue-400'
 
               return (
                 <div className="flex items-center gap-1.5 text-xs text-dark-400 font-medium italic mt-3 pt-2.5 border-t border-dark-700/40 select-none">
                   <span className={`inline-block w-1.5 h-1.5 rounded-full ${engineColor} opacity-80`} />
-                  <span>{rawText.startsWith('—') ? rawText : `— ${rawText}`}</span>
+                  <span>{rawText}</span>
                 </div>
               )
             }
@@ -131,7 +161,6 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps): React.JSX.
               </p>
             )
           },
-          // Lists
           ul: ({ ...props }) => (
             <ul
               className="list-disc list-inside text-sm text-dark-100 mb-2 space-y-1.5 ml-2"
@@ -145,9 +174,8 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps): React.JSX.
             />
           ),
           li: ({ ...props }) => <li className="text-sm text-dark-100 leading-relaxed" {...props} />,
-          // Code blocks
           code: ({ className, children, ...props }) => {
-            const match = /language-(\w+)/.exec(className || '')
+            const match = /language-([\w+-]+)/.exec(className || '')
             const language = match ? match[1] : ''
             const codeString = String(children).replace(/\n$/, '')
             const isInline = !match
@@ -172,14 +200,12 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps): React.JSX.
               </code>
             )
           },
-          // Blockquotes
           blockquote: ({ ...props }) => (
             <blockquote
               className="border-l-4 border-blue-500/50 pl-3 py-1 my-2 bg-blue-500/5 text-sm text-dark-200 italic"
               {...props}
             />
           ),
-          // Links
           a: ({ ...props }) => (
             <a
               className="text-blue-400 hover:text-blue-300 underline underline-offset-2"
@@ -188,13 +214,9 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps): React.JSX.
               {...props}
             />
           ),
-          // Horizontal rule
           hr: ({ ...props }) => <hr className="my-3 border-dark-700/50" {...props} />,
-          // Strong/Bold
           strong: ({ ...props }) => <strong className="font-semibold text-emerald-300" {...props} />,
-          // Emphasis/Italic
           em: ({ ...props }) => <em className="italic text-dark-200" {...props} />,
-          // Tables
           table: ({ ...props }) => (
             <div className="overflow-x-auto my-3">
               <table className="min-w-full border-collapse border border-dark-700/50" {...props} />

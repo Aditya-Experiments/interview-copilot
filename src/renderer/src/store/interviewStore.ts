@@ -1,104 +1,53 @@
 import { create } from 'zustand'
+import {
+  AnswerEntry,
+  AppLogEntry,
+  AppSettings,
+  DEFAULT_AUDIO_CONFIG,
+  DEFAULT_SHORTCUTS,
+  QuestionCategory,
+  SecurityWarning,
+  TranscriptEntry
+} from '../../../shared/types'
 import { ensureParagraphSeparation } from '../components/MarkdownRenderer'
 
-export interface TranscriptEntry {
-  id: string
-  text: string
-  timestamp: number
-  isFinal: boolean
-}
+export type { AnswerEntry, AppLogEntry, AppSettings, TranscriptEntry }
 
-export interface AnswerEntry {
-  id: string
-  question: string
-  answer: string
-  timestamp: number
-  isStreaming: boolean
-  category?: 'architecture_project' | 'behavioral' | 'coding' | 'conceptual' | 'unknown'
-}
-
-export type CodingLanguage = 'cpp' | 'python' | 'java'
-
-export interface AppSettings {
-  sttProvider?: 'groq' | 'deepgram' | 'gemini' | 'openai'
-  llmProvider?: 'groq' | 'gemini' | 'openai'
-  visionProvider?: 'gemini' | 'openai' | 'groq'
-  codingLanguage?: CodingLanguage
-
-  groqApiKeys?: string[]
-  geminiApiKeys?: string[]
-  openaiApiKeys?: string[]
-  deepgramApiKeys?: string[]
-
-  groqApiKey?: string
-  geminiApiKey?: string
-  openaiApiKey: string
-  deepgramApiKey?: string
-
-  openaiModel: string
-  groqModel?: string
-  geminiModel?: string
-
-  alwaysOnTop: boolean
-  windowOpacity: number
-  pauseThreshold: number
-  autoStart: boolean
-  resumeDescription: string
-}
-
-export interface AppLogEntry {
-  id: string
-  timestamp: number
-  level: 'info' | 'warn' | 'error' | 'success'
-  source: string
-  message: string
+function makeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 interface InterviewState {
-  // Status
   isCapturing: boolean
   isConnected: boolean
   isSpeaking: boolean
   isCandidateSpeaking: boolean
   isGenerating: boolean
   isProcessingScreenshot: boolean
-
-  // Click-through / ghost mode (answers & live transcripts untouchable)
   isClickThrough: boolean
-
-  // Chat auto-scroll toggle (Parakeet AI standard)
   autoScrollChat: boolean
 
-  // Transcripts
   transcripts: TranscriptEntry[]
   currentTranscript: string
 
-  // Answers
   answers: AnswerEntry[]
   currentAnswer: string
   currentQuestion: string
-  currentQuestionCategory?: 'architecture_project' | 'behavioral' | 'coding' | 'conceptual' | 'unknown'
+  currentQuestionCategory?: QuestionCategory
+  pendingSource: 'audio' | 'screenshot' | 'manual'
 
-  // Settings
   settings: AppSettings
+  securityWarning: SecurityWarning | null
+  storageBackend: string
   showSettings: boolean
-
-  // History view
   showHistory: boolean
-
-  // Developer mode live logs
   showDevLogs: boolean
   logs: AppLogEntry[]
-
-  // Session timer
-  isSessionActive: boolean
-  sessionStartTime: number | null
-  sessionElapsedTime: number // in milliseconds
-
-  // Errors
   error: string | null
 
-  // Actions
   setCapturing: (isCapturing: boolean) => void
   setConnected: (isConnected: boolean) => void
   setSpeaking: (isSpeaking: boolean) => void
@@ -106,7 +55,7 @@ interface InterviewState {
   setGenerating: (isGenerating: boolean) => void
   setProcessingScreenshot: (processing: boolean) => void
 
-  addTranscript: (entry: TranscriptEntry) => void
+  addTranscript: (entry: Omit<TranscriptEntry, 'id'> & { id?: string }) => void
   setCurrentTranscript: (text: string) => void
   clearTranscripts: () => void
 
@@ -114,35 +63,28 @@ interface InterviewState {
   updateCurrentAnswer: (chunk: string) => void
   setCurrentQuestion: (
     question: string,
-    category?: 'architecture_project' | 'behavioral' | 'coding' | 'conceptual' | 'unknown',
-    isContinuation?: boolean
+    category?: QuestionCategory,
+    isContinuation?: boolean,
+    source?: 'audio' | 'screenshot' | 'manual'
   ) => void
-  finalizeAnswer: () => void | Promise<void>
+  finalizeAnswer: (meta?: { latencyMs?: number; engine?: string }) => Promise<void>
   clearAnswers: () => void
 
   setSettings: (settings: AppSettings) => void
+  setSecurityMeta: (warning: SecurityWarning | null, backend: string) => void
   updateSettings: (updates: Partial<AppSettings>) => void
   setShowSettings: (show: boolean) => void
-
   setShowHistory: (show: boolean) => void
 
-  // Click-through / ghost mode actions
   setClickThrough: (value: boolean) => void
   toggleClickThrough: () => void
-
-  // Chat auto-scroll actions
   setAutoScrollChat: (enabled: boolean) => void
   toggleAutoScrollChat: () => void
 
-  // Developer mode live logs actions
   setShowDevLogs: (show: boolean) => void
+  setLogs: (logs: AppLogEntry[]) => void
   addLog: (log: AppLogEntry) => void
   clearLogs: () => void
-
-  // Session timer actions
-  startSession: () => void
-  endSession: () => void
-  updateSessionTime: (elapsedTime: number) => void
 
   setError: (error: string | null) => void
   clearAll: () => void
@@ -152,27 +94,39 @@ const DEFAULT_SETTINGS: AppSettings = {
   sttProvider: 'groq',
   llmProvider: 'groq',
   visionProvider: 'gemini',
+  codingLanguage: 'cpp',
+  sttLanguage: 'auto',
+  uiLanguage: 'en',
   groqApiKeys: [],
   geminiApiKeys: [],
   openaiApiKeys: [],
   deepgramApiKeys: [],
+  customApiKeys: [],
   groqApiKey: '',
   geminiApiKey: '',
   openaiApiKey: '',
-  openaiModel: '',
+  deepgramApiKey: '',
+  customApiKey: '',
+  openaiModel: 'gpt-4o-mini',
   groqModel: 'qwen/qwen3.8-27b',
   geminiModel: 'gemini-3.5-flash-lite',
-  codingLanguage: 'cpp',
-  deepgramApiKey: '',
+  customBaseUrl: '',
+  customModel: '',
+  sessionOnlyKeys: false,
   alwaysOnTop: true,
   windowOpacity: 1.0,
   pauseThreshold: 1500,
   autoStart: false,
-  resumeDescription: ''
+  hideDockIcon: false,
+  screenshotMode: 'region',
+  showScreenPreview: true,
+  resumeDescription: '',
+  activeProfileId: '',
+  audioConfig: { ...DEFAULT_AUDIO_CONFIG },
+  shortcuts: { ...DEFAULT_SHORTCUTS }
 }
 
 export const useInterviewStore = create<InterviewState>((set, get) => ({
-  // Initial state
   isCapturing: false,
   isConnected: false,
   isSpeaking: false,
@@ -189,20 +143,17 @@ export const useInterviewStore = create<InterviewState>((set, get) => ({
   currentAnswer: '',
   currentQuestion: '',
   currentQuestionCategory: undefined,
+  pendingSource: 'audio',
 
   settings: DEFAULT_SETTINGS,
+  securityWarning: null,
+  storageBackend: '',
   showSettings: false,
   showHistory: false,
   showDevLogs: false,
   logs: [],
-
-  isSessionActive: true,
-  sessionStartTime: null,
-  sessionElapsedTime: 0,
-
   error: null,
 
-  // Actions
   setCapturing: (isCapturing) => set({ isCapturing }),
   setConnected: (isConnected) => set({ isConnected }),
   setSpeaking: (isSpeaking) => set({ isSpeaking }),
@@ -212,24 +163,25 @@ export const useInterviewStore = create<InterviewState>((set, get) => ({
 
   setClickThrough: (value) => set({ isClickThrough: value }),
   toggleClickThrough: () => set((state) => ({ isClickThrough: !state.isClickThrough })),
-
   setAutoScrollChat: (enabled) => set({ autoScrollChat: enabled }),
   toggleAutoScrollChat: () => set((state) => ({ autoScrollChat: !state.autoScrollChat })),
 
   setShowDevLogs: (show) => set({ showDevLogs: show }),
+  setLogs: (logs) => set({ logs }),
   addLog: (log) =>
     set((state) => ({
-      logs: [...state.logs.slice(-200), log] // Keep last 200 log entries
+      logs: [...state.logs.slice(-499), log]
     })),
   clearLogs: () => set({ logs: [] }),
 
   addTranscript: (entry) =>
     set((state) => ({
-      transcripts: [...state.transcripts.slice(-50), entry] // Keep last 50 entries
+      transcripts: [
+        ...state.transcripts.slice(-99),
+        { ...entry, id: entry.id || makeId() }
+      ]
     })),
-
   setCurrentTranscript: (text) => set({ currentTranscript: text }),
-
   clearTranscripts: () => set({ transcripts: [], currentTranscript: '' }),
 
   addAnswer: (entry) =>
@@ -246,28 +198,23 @@ export const useInterviewStore = create<InterviewState>((set, get) => ({
       isGenerating: true
     })),
 
-  setCurrentQuestion: (question, category, isContinuation) =>
+  // Fix #3: ALWAYS archive any non-empty currentAnswer before resetting for the next turn (even on isContinuation!)
+  setCurrentQuestion: (question, category, _isContinuation, source = 'audio') =>
     set((state) => {
       let nextAnswers = state.answers
-
-      // If there was an existing answer from a previous distinct question, archive it to answers list now
-      if (
-        state.currentAnswer &&
-        state.currentQuestion &&
-        state.currentQuestion !== question &&
-        !isContinuation
-      ) {
-        nextAnswers = [
-          ...state.answers,
-          {
-            id: Date.now().toString(),
-            question: state.currentQuestion,
-            answer: ensureParagraphSeparation(state.currentAnswer),
-            timestamp: Date.now(),
-            isStreaming: false,
-            category: state.currentQuestionCategory
-          }
-        ]
+      if (state.currentAnswer.trim() && state.currentQuestion) {
+        const archived: AnswerEntry = {
+          id: makeId(),
+          question: state.currentQuestion,
+          answer: ensureParagraphSeparation(state.currentAnswer),
+          timestamp: Date.now(),
+          isStreaming: false,
+          category: state.currentQuestionCategory,
+          source: state.pendingSource
+        }
+        nextAnswers = [...state.answers, archived]
+        // Persist archived entry so nothing is ever lost
+        window.api?.saveHistoryEntry(archived).catch(() => undefined)
       }
 
       return {
@@ -275,36 +222,39 @@ export const useInterviewStore = create<InterviewState>((set, get) => ({
         currentQuestion: question,
         currentQuestionCategory: category || state.currentQuestionCategory,
         currentAnswer: '',
+        pendingSource: source,
         isGenerating: true
       }
     }),
 
-  finalizeAnswer: async () => {
+  finalizeAnswer: async (meta) => {
     const state = get()
-    if (state.currentAnswer && state.currentQuestion) {
+    if (state.currentAnswer.trim() && state.currentQuestion) {
       const entry: AnswerEntry = {
-        id: Date.now().toString(),
+        id: makeId(),
         question: state.currentQuestion,
         answer: ensureParagraphSeparation(state.currentAnswer),
         timestamp: Date.now(),
         isStreaming: false,
-        category: state.currentQuestionCategory
+        category: state.currentQuestionCategory,
+        latencyMs: meta?.latencyMs,
+        engine: meta?.engine,
+        source: state.pendingSource
       }
-      set((state) => ({
-        answers: [...state.answers, entry], // Preserve ALL answers throughout entire interview without deleting any!
+      set((s) => ({
+        answers: [...s.answers, entry],
         currentAnswer: '',
         currentQuestion: '',
         currentQuestionCategory: undefined,
         isGenerating: false
       }))
-      // Save to history
       try {
         await window.api.saveHistoryEntry(entry)
       } catch (err) {
         console.error('Failed to save history entry:', err)
       }
     } else {
-      set({ isGenerating: false })
+      set({ isGenerating: false, currentAnswer: '', currentQuestion: '' })
     }
   },
 
@@ -318,39 +268,14 @@ export const useInterviewStore = create<InterviewState>((set, get) => ({
     }),
 
   setSettings: (settings) => set({ settings }),
-
+  setSecurityMeta: (securityWarning, storageBackend) => set({ securityWarning, storageBackend }),
   updateSettings: (updates) =>
     set((state) => ({
       settings: { ...state.settings, ...updates }
     })),
 
   setShowSettings: (show) => set({ showSettings: show }),
-
   setShowHistory: (show) => set({ showHistory: show }),
-
-  startSession: () =>
-    set({
-      isSessionActive: true,
-      sessionStartTime: Date.now(),
-      sessionElapsedTime: 0
-    }),
-
-  endSession: () =>
-    set((state) => ({
-      isSessionActive: false,
-      // Keep sessionStartTime and sessionElapsedTime frozen
-      sessionStartTime: state.sessionStartTime,
-      sessionElapsedTime: state.sessionElapsedTime
-    })),
-
-  updateSessionTime: (elapsedTime) =>
-    set((state) => {
-      if (state.isSessionActive) {
-        return { sessionElapsedTime: elapsedTime }
-      }
-      return state
-    }),
-
   setError: (error) => set({ error }),
 
   clearAll: () =>

@@ -7,27 +7,45 @@ files:
   - '!src/*'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
-  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
-  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml,pnpm-workspace.yaml}'
+  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json,vitest.config.*}'
 asarUnpack:
   - resources/**
 win:
   executableName: Interview Copilot
+  icon: build/icon.ico
+  requestedExecutionLevel: asInvoker
+  target:
+    - target: nsis
+      arch:
+        - x64
 nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  differentialPackage: true
   artifactName: ${name}-${version}-setup.${ext}
   shortcutName: ${productName}
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
+  createStartMenuShortcut: true
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
 mac:
   target:
     - dir
     - zip
+    - dmg
+  minimumSystemVersion: '13.0'
+  entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
-    - NSCameraUsageDescription: Application requests access to the device's camera.
-    - NSMicrophoneUsageDescription: Application requests access to the device's microphone.
-    - NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
-    - NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
+    NSCameraUsageDescription: Interview Copilot optionally accesses the camera when requested.
+    NSMicrophoneUsageDescription: Interview Copilot uses your microphone for candidate voice detection and mock interview practice.
+    NSAudioCaptureUsageDescription: Interview Copilot captures system interview audio played by your computer (macOS 14.2+ Core Audio Tap).
+    NSScreenCaptureUsageDescription: Interview Copilot needs Screen Recording permission for system audio capture and screenshot question solving.
+    NSDocumentsFolderUsageDescription: Interview Copilot reads documents you select for your local Knowledge Base.
+    NSDownloadsFolderUsageDescription: Interview Copilot accesses Downloads only when you choose files to import.
   notarize: false
 dmg:
   artifactName: ${name}-${version}.${ext}
@@ -35,13 +53,14 @@ linux:
   target:
     - AppImage
     - deb
-  maintainer: electronjs.org
+  maintainer: interview-copilot.app
   category: Utility
 appImage:
   artifactName: ${name}-${version}.${ext}
 npmRebuild: false
 publish:
-  provider: generic
-  url: https://interview-copilot.app/auto-updates
+  provider: github
+  owner: Aditya-Experiments
+  repo: interview-copilot
 electronDownload:
   mirror: https://npmmirror.com/mirrors/electron/

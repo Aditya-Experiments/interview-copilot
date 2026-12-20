@@ -2,79 +2,69 @@ import { config } from 'dotenv'
 import { app, safeStorage } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
+import {
+  AppSettings,
+  DEFAULT_AUDIO_CONFIG,
+  DEFAULT_SHORTCUTS,
+  SecurityWarning,
+  SettingsSnapshot
+} from '../../shared/types'
 
-// Load environment variables from .env file
 config()
 
-export type SttProvider = 'groq' | 'deepgram' | 'gemini' | 'openai'
-export type LlmProvider = 'groq' | 'gemini' | 'openai'
-export type VisionProvider = 'gemini' | 'openai' | 'groq'
-export type CodingLanguage = 'cpp' | 'python' | 'java'
-
-export interface AppSettings {
-  sttProvider?: SttProvider
-  llmProvider?: LlmProvider
-  visionProvider?: VisionProvider
-  codingLanguage?: CodingLanguage
-
-  groqApiKeys?: string[]
-  geminiApiKeys?: string[]
-  openaiApiKeys?: string[]
-  deepgramApiKeys?: string[]
-
-  // Legacy single key fields kept for backward compatibility:
-  groqApiKey?: string
-  geminiApiKey?: string
-  openaiApiKey: string
-  deepgramApiKey?: string
-
-  openaiModel: string
-  groqModel?: string
-  geminiModel?: string
-
-  alwaysOnTop: boolean
-  windowOpacity: number
-  pauseThreshold: number
-  autoStart: boolean
-  resumeDescription: string
-}
-
-// Load from environment variables if available
 const getEnvApiKey = (key: string): string => {
   return process.env[key] || process.env[`VITE_${key}`] || ''
 }
 
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   sttProvider: 'groq',
   llmProvider: 'groq',
   visionProvider: 'gemini',
+  codingLanguage: 'cpp',
+  sttLanguage: 'auto',
+  uiLanguage: 'en',
+
   groqApiKeys: [],
   geminiApiKeys: [],
   openaiApiKeys: [],
   deepgramApiKeys: [],
+  customApiKeys: [],
+
   groqApiKey: getEnvApiKey('GROQ_API_KEY') || '',
   geminiApiKey: getEnvApiKey('GEMINI_API_KEY') || '',
   openaiApiKey: getEnvApiKey('OPENAI_API_KEY') || '',
+  deepgramApiKey: getEnvApiKey('DEEPGRAM_API_KEY') || '',
+  customApiKey: '',
+
   openaiModel:
-    process.env.GROQ_MODEL ||
-    process.env.VITE_GROQ_MODEL ||
-    process.env.GEMINI_MODEL ||
-    process.env.VITE_GEMINI_MODEL ||
     process.env.OPENAI_MODEL ||
     process.env.VITE_OPENAI_MODEL ||
-    'qwen/qwen3.8-27b',
-  groqModel: 'qwen/qwen3.8-27b',
-  geminiModel: 'gemini-3.5-flash-lite',
-  codingLanguage: 'cpp',
-  deepgramApiKey: getEnvApiKey('DEEPGRAM_API_KEY') || '',
+    'gpt-4o-mini',
+  groqModel: process.env.GROQ_MODEL || process.env.VITE_GROQ_MODEL || 'qwen/qwen3.8-27b',
+  geminiModel: process.env.GEMINI_MODEL || process.env.VITE_GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  customBaseUrl: '',
+  customModel: '',
+
+  sessionOnlyKeys: false,
   alwaysOnTop: true,
   windowOpacity: 1.0,
   pauseThreshold: 1500,
   autoStart: false,
-  resumeDescription: ''
+  hideDockIcon: false,
+  screenshotMode: 'region',
+  showScreenPreview: true,
+  resumeDescription: '',
+  activeProfileId: '',
+
+  audioConfig: { ...DEFAULT_AUDIO_CONFIG },
+  shortcuts: { ...DEFAULT_SHORTCUTS }
 }
 
-const decryptKeyList = (savedSettings: Record<string, any>, keyField: string, encField: string): string[] => {
+const decryptKeyList = (
+  savedSettings: Record<string, any>,
+  keyField: string,
+  encField: string
+): string[] => {
   const result: string[] = []
   if (Array.isArray(savedSettings[keyField])) {
     for (const k of savedSettings[keyField]) {
@@ -91,7 +81,7 @@ const decryptKeyList = (savedSettings: Record<string, any>, keyField: string, en
           result.push(decrypted)
         }
       } catch {
-        // ignore decryption error
+        // ignore decryption failure (e.g. rotated keychain)
       }
     }
     delete savedSettings[encField]
@@ -99,13 +89,29 @@ const decryptKeyList = (savedSettings: Record<string, any>, keyField: string, en
   return result
 }
 
-const encryptKeyList = (settingsToSave: Record<string, any>, keyField: string, encField: string): void => {
+const encryptKeyList = (
+  settingsToSave: Record<string, any>,
+  keyField: string,
+  encField: string,
+  canEncrypt: boolean,
+  sessionOnly: boolean
+): void => {
   const keys: string[] = Array.isArray(settingsToSave[keyField])
     ? (settingsToSave[keyField] as string[]).map((k) => k.trim()).filter(Boolean)
     : []
-  if (keys.length > 0 && safeStorage.isEncryptionAvailable()) {
+
+  if (sessionOnly) {
+    settingsToSave[keyField] = []
+    delete settingsToSave[encField]
+    return
+  }
+
+  if (keys.length > 0 && canEncrypt) {
     settingsToSave[encField] = keys.map((k) => safeStorage.encryptString(k).toString('base64'))
     settingsToSave[keyField] = []
+  } else {
+    settingsToSave[keyField] = keys
+    delete settingsToSave[encField]
   }
 }
 
@@ -113,97 +119,143 @@ export class SettingsManager {
   private settingsPath: string
   private settings: AppSettings
 
-  constructor() {
-    const userDataPath = app.getPath('userData')
-    this.settingsPath = path.join(userDataPath, 'settings.json')
+  constructor(customPath?: string) {
+    this.settingsPath = customPath || path.join(app.getPath('userData'), 'settings.json')
     this.settings = this.loadSettings()
+  }
+
+  getStorageBackend(): string {
+    try {
+      if (typeof safeStorage.getSelectedStorageBackend === 'function') {
+        return safeStorage.getSelectedStorageBackend()
+      }
+      return safeStorage.isEncryptionAvailable() ? 'os_keychain' : 'unavailable'
+    } catch {
+      return 'unavailable'
+    }
+  }
+
+  getSecurityWarning(): SecurityWarning | null {
+    if (this.settings.sessionOnlyKeys) return null
+
+    if (!safeStorage.isEncryptionAvailable()) {
+      return {
+        code: 'encryption_unavailable',
+        message:
+          'OS keychain encryption is unavailable. API keys would be stored in plaintext unless you enable "Session-Only Keys".'
+      }
+    }
+
+    if (process.platform === 'linux' && this.getStorageBackend() === 'basic_text') {
+      return {
+        code: 'linux_basic_text',
+        message:
+          'Linux keyring (GNOME Keyring/KWallet) not detected. Electron falls back to insecure basic_text storage — enable "Session-Only Keys" to avoid saving keys to disk.'
+      }
+    }
+
+    return null
+  }
+
+  getSnapshot(): SettingsSnapshot {
+    return {
+      settings: this.getSettings(),
+      securityWarning: this.getSecurityWarning(),
+      storageBackend: this.getStorageBackend()
+    }
+  }
+
+  private normalizeKeys(arr: unknown, single?: unknown): string[] {
+    const out: string[] = []
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim() && !out.includes(item.trim())) {
+          out.push(item.trim())
+        }
+      }
+    }
+    if (typeof single === 'string' && single.trim() && !out.includes(single.trim())) {
+      out.push(single.trim())
+    }
+    return out
   }
 
   private loadSettings(): AppSettings {
     try {
       if (fs.existsSync(this.settingsPath)) {
         const data = fs.readFileSync(this.settingsPath, 'utf-8')
-        const savedSettings = JSON.parse(data)
+        const savedSettings = JSON.parse(data) as Record<string, any>
 
-        // Decrypt key arrays
         const groqKeys = decryptKeyList(savedSettings, 'groqApiKeys', 'groqApiKeysEncrypted')
         const geminiKeys = decryptKeyList(savedSettings, 'geminiApiKeys', 'geminiApiKeysEncrypted')
         const openaiKeys = decryptKeyList(savedSettings, 'openaiApiKeys', 'openaiApiKeysEncrypted')
-        const deepgramKeys = decryptKeyList(savedSettings, 'deepgramApiKeys', 'deepgramApiKeysEncrypted')
+        const deepgramKeys = decryptKeyList(
+          savedSettings,
+          'deepgramApiKeys',
+          'deepgramApiKeysEncrypted'
+        )
+        const customKeys = decryptKeyList(savedSettings, 'customApiKeys', 'customApiKeysEncrypted')
 
-        // Decrypt legacy single keys
+        // Decrypt legacy single-key fields
         if (safeStorage.isEncryptionAvailable()) {
-          if (savedSettings.groqApiKeyEncrypted) {
-            try {
-              const k = safeStorage.decryptString(Buffer.from(savedSettings.groqApiKeyEncrypted, 'base64')).trim()
-              if (k && !groqKeys.includes(k)) groqKeys.push(k)
-              delete savedSettings.groqApiKeyEncrypted
-            } catch {
-              // ignore
-            }
-          }
-          if (savedSettings.geminiApiKeyEncrypted) {
-            try {
-              const k = safeStorage.decryptString(Buffer.from(savedSettings.geminiApiKeyEncrypted, 'base64')).trim()
-              if (k && !geminiKeys.includes(k)) geminiKeys.push(k)
-              delete savedSettings.geminiApiKeyEncrypted
-            } catch {
-              // ignore
+          const legacyMap: Array<{ enc: string; target: string[] }> = [
+            { enc: 'groqApiKeyEncrypted', target: groqKeys },
+            { enc: 'geminiApiKeyEncrypted', target: geminiKeys },
+            { enc: 'deepgramApiKeyEncrypted', target: deepgramKeys },
+            { enc: 'customApiKeyEncrypted', target: customKeys }
+          ]
+          for (const { enc, target } of legacyMap) {
+            if (savedSettings[enc]) {
+              try {
+                const k = safeStorage.decryptString(Buffer.from(savedSettings[enc], 'base64')).trim()
+                if (k && !target.includes(k)) target.push(k)
+              } catch {
+                // ignore
+              }
+              delete savedSettings[enc]
             }
           }
           if (savedSettings.openaiApiKeyEncrypted) {
             try {
-              const k = safeStorage.decryptString(Buffer.from(savedSettings.openaiApiKeyEncrypted, 'base64')).trim()
+              const k = safeStorage
+                .decryptString(Buffer.from(savedSettings.openaiApiKeyEncrypted, 'base64'))
+                .trim()
               if (k) {
                 if (k.startsWith('gsk_') && !groqKeys.includes(k)) groqKeys.push(k)
-                else if ((k.startsWith('AIza') || k.startsWith('AQ.')) && !geminiKeys.includes(k)) geminiKeys.push(k)
+                else if ((k.startsWith('AIza') || k.startsWith('AQ.')) && !geminiKeys.includes(k))
+                  geminiKeys.push(k)
                 else if (!openaiKeys.includes(k)) openaiKeys.push(k)
               }
-              delete savedSettings.openaiApiKeyEncrypted
             } catch {
               // ignore
             }
-          }
-          if (savedSettings.deepgramApiKeyEncrypted) {
-            try {
-              const k = safeStorage.decryptString(Buffer.from(savedSettings.deepgramApiKeyEncrypted, 'base64')).trim()
-              if (k && !deepgramKeys.includes(k)) deepgramKeys.push(k)
-              delete savedSettings.deepgramApiKeyEncrypted
-            } catch {
-              // ignore
-            }
+            delete savedSettings.openaiApiKeyEncrypted
           }
         }
 
-        // Migrate plain single keys if any
-        if (savedSettings.groqApiKey && !groqKeys.includes(savedSettings.groqApiKey.trim())) {
-          groqKeys.push(savedSettings.groqApiKey.trim())
+        // Migrate any plain single-key fields that existed on disk
+        if (typeof savedSettings.groqApiKey === 'string' && savedSettings.groqApiKey.trim()) {
+          const k = savedSettings.groqApiKey.trim()
+          if (!groqKeys.includes(k)) groqKeys.push(k)
         }
-        if (savedSettings.geminiApiKey && !geminiKeys.includes(savedSettings.geminiApiKey.trim())) {
-          geminiKeys.push(savedSettings.geminiApiKey.trim())
+        if (typeof savedSettings.geminiApiKey === 'string' && savedSettings.geminiApiKey.trim()) {
+          const k = savedSettings.geminiApiKey.trim()
+          if (!geminiKeys.includes(k)) geminiKeys.push(k)
         }
-        if (savedSettings.openaiApiKey) {
+        if (typeof savedSettings.deepgramApiKey === 'string' && savedSettings.deepgramApiKey.trim()) {
+          const k = savedSettings.deepgramApiKey.trim()
+          if (!deepgramKeys.includes(k)) deepgramKeys.push(k)
+        }
+        if (typeof savedSettings.customApiKey === 'string' && savedSettings.customApiKey.trim()) {
+          const k = savedSettings.customApiKey.trim()
+          if (!customKeys.includes(k)) customKeys.push(k)
+        }
+        if (typeof savedSettings.openaiApiKey === 'string' && savedSettings.openaiApiKey.trim()) {
           const k = savedSettings.openaiApiKey.trim()
           if (k.startsWith('gsk_') && !groqKeys.includes(k)) groqKeys.push(k)
-          else if ((k.startsWith('AIza') || k.startsWith('AQ.')) && !geminiKeys.includes(k)) geminiKeys.push(k)
+          else if ((k.startsWith('AIza') || k.startsWith('AQ.')) && !geminiKeys.includes(k))
+            geminiKeys.push(k)
           else if (!openaiKeys.includes(k)) openaiKeys.push(k)
-        }
-        if (savedSettings.deepgramApiKey && !deepgramKeys.includes(savedSettings.deepgramApiKey.trim())) {
-          deepgramKeys.push(savedSettings.deepgramApiKey.trim())
-        }
-
-        if (
-          savedSettings.groqModel === 'llama-3.1-8b-instant' ||
-          savedSettings.groqModel === 'llama-3.3-70b-versatile' ||
-          !savedSettings.groqModel
-        ) {
-          savedSettings.groqModel = 'qwen/qwen3.8-27b'
-        }
-        if (savedSettings.geminiModel === 'gemini-2.5-flash' || savedSettings.geminiModel === 'gemini-2.5-flash-lite') {
-          savedSettings.geminiModel = 'gemini-3.5-flash-lite'
-        }
-        if (!savedSettings.codingLanguage || !['cpp', 'python', 'java'].includes(savedSettings.codingLanguage)) {
-          savedSettings.codingLanguage = 'cpp'
         }
 
         const loaded: AppSettings = {
@@ -213,35 +265,94 @@ export class SettingsManager {
           geminiApiKeys: geminiKeys,
           openaiApiKeys: openaiKeys,
           deepgramApiKeys: deepgramKeys,
-          groqApiKey: groqKeys[0] || savedSettings.groqApiKey || '',
-          geminiApiKey: geminiKeys[0] || savedSettings.geminiApiKey || '',
-          openaiApiKey: openaiKeys[0] || groqKeys[0] || geminiKeys[0] || savedSettings.openaiApiKey || '',
-          deepgramApiKey: deepgramKeys[0] || savedSettings.deepgramApiKey || ''
+          customApiKeys: customKeys,
+          groqApiKey: groqKeys[0] || '',
+          geminiApiKey: geminiKeys[0] || '',
+          openaiApiKey: openaiKeys[0] || groqKeys[0] || geminiKeys[0] || '',
+          deepgramApiKey: deepgramKeys[0] || '',
+          customApiKey: customKeys[0] || '',
+          audioConfig: {
+            ...DEFAULT_AUDIO_CONFIG,
+            ...(savedSettings.audioConfig || {})
+          },
+          shortcuts: {
+            ...DEFAULT_SHORTCUTS,
+            ...(savedSettings.shortcuts || {})
+          }
         }
 
+        if (!['cpp', 'python', 'java'].includes(loaded.codingLanguage)) {
+          loaded.codingLanguage = 'cpp'
+        }
+        loaded.windowOpacity = Math.max(0.15, Math.min(1, Number(loaded.windowOpacity) || 1))
         return loaded
       }
     } catch (error) {
       console.error('Failed to load settings:', error)
     }
-    return { ...DEFAULT_SETTINGS }
+
+    const envGroq = this.normalizeKeys([], DEFAULT_SETTINGS.groqApiKey)
+    const envGemini = this.normalizeKeys([], DEFAULT_SETTINGS.geminiApiKey)
+    const envOpenAI = this.normalizeKeys([], DEFAULT_SETTINGS.openaiApiKey)
+    const envDeepgram = this.normalizeKeys([], DEFAULT_SETTINGS.deepgramApiKey)
+    return {
+      ...DEFAULT_SETTINGS,
+      groqApiKeys: envGroq,
+      geminiApiKeys: envGemini,
+      openaiApiKeys: envOpenAI,
+      deepgramApiKeys: envDeepgram,
+      customApiKeys: [],
+      audioConfig: { ...DEFAULT_AUDIO_CONFIG },
+      shortcuts: { ...DEFAULT_SHORTCUTS }
+    }
   }
 
   private saveSettings(): void {
     try {
+      const dir = path.dirname(this.settingsPath)
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true })
+      }
       const settingsToSave: Record<string, any> = { ...this.settings }
+      const canEncrypt = safeStorage.isEncryptionAvailable()
+      const sessionOnly = Boolean(this.settings.sessionOnlyKeys)
 
-      // Encrypt arrays of keys
-      encryptKeyList(settingsToSave, 'groqApiKeys', 'groqApiKeysEncrypted')
-      encryptKeyList(settingsToSave, 'geminiApiKeys', 'geminiApiKeysEncrypted')
-      encryptKeyList(settingsToSave, 'openaiApiKeys', 'openaiApiKeysEncrypted')
-      encryptKeyList(settingsToSave, 'deepgramApiKeys', 'deepgramApiKeysEncrypted')
+      encryptKeyList(settingsToSave, 'groqApiKeys', 'groqApiKeysEncrypted', canEncrypt, sessionOnly)
+      encryptKeyList(
+        settingsToSave,
+        'geminiApiKeys',
+        'geminiApiKeysEncrypted',
+        canEncrypt,
+        sessionOnly
+      )
+      encryptKeyList(
+        settingsToSave,
+        'openaiApiKeys',
+        'openaiApiKeysEncrypted',
+        canEncrypt,
+        sessionOnly
+      )
+      encryptKeyList(
+        settingsToSave,
+        'deepgramApiKeys',
+        'deepgramApiKeysEncrypted',
+        canEncrypt,
+        sessionOnly
+      )
+      encryptKeyList(
+        settingsToSave,
+        'customApiKeys',
+        'customApiKeysEncrypted',
+        canEncrypt,
+        sessionOnly
+      )
 
-      // Clear plain key strings in file for security
+      // Strip legacy single-key fields on disk (arrays hold the authoritative encrypted lists)
       delete settingsToSave.groqApiKey
       delete settingsToSave.geminiApiKey
       delete settingsToSave.openaiApiKey
       delete settingsToSave.deepgramApiKey
+      delete settingsToSave.customApiKey
 
       fs.writeFileSync(this.settingsPath, JSON.stringify(settingsToSave, null, 2))
     } catch (error) {
@@ -250,51 +361,86 @@ export class SettingsManager {
   }
 
   getSettings(): AppSettings {
-    return { ...this.settings }
+    return {
+      ...this.settings,
+      groqApiKeys: [...this.settings.groqApiKeys],
+      geminiApiKeys: [...this.settings.geminiApiKeys],
+      openaiApiKeys: [...this.settings.openaiApiKeys],
+      deepgramApiKeys: [...this.settings.deepgramApiKeys],
+      customApiKeys: [...this.settings.customApiKeys],
+      audioConfig: { ...this.settings.audioConfig },
+      shortcuts: { ...this.settings.shortcuts }
+    }
   }
 
   updateSettings(updates: Partial<AppSettings>): AppSettings {
-    // If arrays were updated, ensure single key aliases stay synced
-    const newSettings = { ...this.settings, ...updates }
-    if (updates.groqApiKeys) {
-      newSettings.groqApiKey = updates.groqApiKeys[0] || ''
-    }
-    if (updates.geminiApiKeys) {
-      newSettings.geminiApiKey = updates.geminiApiKeys[0] || ''
-    }
-    if (updates.openaiApiKeys) {
-      newSettings.openaiApiKey = updates.openaiApiKeys[0] || ''
-    }
-    if (updates.deepgramApiKeys) {
-      newSettings.deepgramApiKey = updates.deepgramApiKeys[0] || ''
+    const merged: AppSettings = {
+      ...this.settings,
+      ...updates,
+      audioConfig: {
+        ...this.settings.audioConfig,
+        ...(updates.audioConfig || {})
+      },
+      shortcuts: {
+        ...this.settings.shortcuts,
+        ...(updates.shortcuts || {})
+      }
     }
 
-    // Ensure fallback openaiApiKey alias is never wiped empty if other keys exist
-    if (!newSettings.openaiApiKey) {
-      newSettings.openaiApiKey =
-        (newSettings.openaiApiKeys && newSettings.openaiApiKeys[0]) ||
-        (newSettings.groqApiKeys && newSettings.groqApiKeys[0]) ||
-        (newSettings.geminiApiKeys && newSettings.geminiApiKeys[0]) ||
-        newSettings.groqApiKey ||
-        newSettings.geminiApiKey ||
-        updates.openaiApiKey ||
-        ''
+    // Keep arrays and single-key aliases strictly synchronized in both directions
+    if (updates.groqApiKeys !== undefined) {
+      merged.groqApiKeys = this.normalizeKeys(updates.groqApiKeys)
+      merged.groqApiKey = merged.groqApiKeys[0] || ''
+    } else if (updates.groqApiKey !== undefined) {
+      merged.groqApiKeys = this.normalizeKeys([], updates.groqApiKey)
+      merged.groqApiKey = merged.groqApiKeys[0] || ''
     }
 
-    this.settings = newSettings
+    if (updates.geminiApiKeys !== undefined) {
+      merged.geminiApiKeys = this.normalizeKeys(updates.geminiApiKeys)
+      merged.geminiApiKey = merged.geminiApiKeys[0] || ''
+    } else if (updates.geminiApiKey !== undefined) {
+      merged.geminiApiKeys = this.normalizeKeys([], updates.geminiApiKey)
+      merged.geminiApiKey = merged.geminiApiKeys[0] || ''
+    }
+
+    if (updates.openaiApiKeys !== undefined) {
+      merged.openaiApiKeys = this.normalizeKeys(updates.openaiApiKeys)
+      merged.openaiApiKey = merged.openaiApiKeys[0] || ''
+    } else if (updates.openaiApiKey !== undefined && updates.openaiApiKey !== merged.groqApiKey && updates.openaiApiKey !== merged.geminiApiKey) {
+      merged.openaiApiKeys = this.normalizeKeys([], updates.openaiApiKey)
+      merged.openaiApiKey = merged.openaiApiKeys[0] || ''
+    }
+
+    if (updates.deepgramApiKeys !== undefined) {
+      merged.deepgramApiKeys = this.normalizeKeys(updates.deepgramApiKeys)
+      merged.deepgramApiKey = merged.deepgramApiKeys[0] || ''
+    } else if (updates.deepgramApiKey !== undefined) {
+      merged.deepgramApiKeys = this.normalizeKeys([], updates.deepgramApiKey)
+      merged.deepgramApiKey = merged.deepgramApiKeys[0] || ''
+    }
+
+    if (updates.customApiKeys !== undefined) {
+      merged.customApiKeys = this.normalizeKeys(updates.customApiKeys)
+      merged.customApiKey = merged.customApiKeys[0] || ''
+    } else if (updates.customApiKey !== undefined) {
+      merged.customApiKeys = this.normalizeKeys([], updates.customApiKey)
+      merged.customApiKey = merged.customApiKeys[0] || ''
+    }
+
+    merged.windowOpacity = Math.max(0.15, Math.min(1, Number(merged.windowOpacity) || 1))
+    this.settings = merged
     this.saveSettings()
     return this.getSettings()
   }
 
   hasApiKeys(): boolean {
     return Boolean(
-      (this.settings.groqApiKeys && this.settings.groqApiKeys.length > 0) ||
-      (this.settings.geminiApiKeys && this.settings.geminiApiKeys.length > 0) ||
-      (this.settings.openaiApiKeys && this.settings.openaiApiKeys.length > 0) ||
-      this.settings.groqApiKey ||
-      this.settings.geminiApiKey ||
-      this.settings.openaiApiKey ||
-      this.settings.deepgramApiKey
+      this.settings.groqApiKeys.length > 0 ||
+        this.settings.geminiApiKeys.length > 0 ||
+        this.settings.openaiApiKeys.length > 0 ||
+        this.settings.deepgramApiKeys.length > 0 ||
+        (this.settings.customBaseUrl.trim() && this.settings.customModel.trim())
     )
   }
 
@@ -303,7 +449,6 @@ export class SettingsManager {
   }
 
   setSetting<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
-    this.settings[key] = value
-    this.saveSettings()
+    this.updateSettings({ [key]: value } as Partial<AppSettings>)
   }
 }

@@ -1,195 +1,204 @@
-import { electronApp, is, optimizer } from '@electron-toolkit/utils'
-import { app, BrowserWindow, globalShortcut, nativeImage, screen, session, shell } from 'electron'
-import { join } from 'path'
-import icon from '../../resources/icon.png?asset'
+import { electronApp, optimizer } from '@electron-toolkit/utils'
+import { app, desktopCapturer, powerMonitor, screen, session } from 'electron'
 import { cleanupIpcHandlers, initializeIpcHandlers } from './ipc/handlers'
+import { logService } from './services/logService'
+import { SettingsManager } from './services/settingsManager'
+import { shortcutManager } from './services/shortcutManager'
+import { WindowController } from './services/windowController'
 
-let mainWindow: BrowserWindow | null = null
+logService.init()
 
-function setupGlobalStealthShortcuts(win: BrowserWindow): void {
-  let isStealthHidden = false
-  let savedOpacity = 1
-
-  // 1. Instant Screenshot & Solve (Cmd/Ctrl + Shift + S)
-  globalShortcut.register('CommandOrControl+Shift+S', () => {
-    console.log('[StealthHotkey] Triggered Screenshot & Solve (Cmd/Ctrl+Shift+S)')
-    win.webContents.send('trigger-screenshot-solve')
-  })
-
-  // 2. Instant Stealth Clear (Cmd/Ctrl + Shift + C) - wipes active answers & transcript
-  globalShortcut.register('CommandOrControl+Shift+C', () => {
-    console.log('[StealthHotkey] Triggered Stealth Clear (Cmd/Ctrl+Shift+C)')
-    win.webContents.send('trigger-stealth-clear')
-  })
-
-  // 3. Stealth Panic Toggle (Cmd/Ctrl + Shift + H) - Zero-Focus-Steal Hide/Unhide
-  // Keeps the browser tab 100% focused and active at all times without triggering blur events
-  globalShortcut.register('CommandOrControl+Shift+H', () => {
-    if (win.isDestroyed()) return
-
-    if (!isStealthHidden && win.isVisible() && win.getOpacity() > 0) {
-      console.log('[StealthHotkey] Window stealth-hidden without focus change (Cmd/Ctrl+Shift+H)')
-      isStealthHidden = true
-      savedOpacity = win.getOpacity() > 0 ? win.getOpacity() : (savedOpacity || 1)
-      if (win.isFocused()) {
-        win.blur()
-      }
-      // Set opacity to 0 and forward mouse events so it's 100% invisible and clicks pass through to browser
-      win.setOpacity(0)
-      win.setIgnoreMouseEvents(true, { forward: true })
-    } else {
-      console.log('[StealthHotkey] Window stealth-shown without stealing focus (Cmd/Ctrl+Shift+H)')
-      isStealthHidden = false
-      if (!win.isVisible()) {
-        win.showInactive()
-      }
-      if (process.platform === 'darwin') {
-        win.setAlwaysOnTop(true, 'screen-saver')
-        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-      } else {
-        win.setAlwaysOnTop(true, 'screen-saver')
-      }
-      win.setContentProtection(true)
-      win.setIgnoreMouseEvents(false)
-      win.setOpacity(savedOpacity > 0 ? savedOpacity : 1)
-    }
-  })
-
-  // 4. Fine-tune opacity up (Cmd/Ctrl + Shift + Up)
-  globalShortcut.register('CommandOrControl+Shift+Up', () => {
-    if (win.isDestroyed()) return
-    const current = win.getOpacity()
-    const next = Math.min(1, Math.round((current + 0.15) * 100) / 100)
-    win.setOpacity(next)
-    savedOpacity = next
-    isStealthHidden = false
-    win.setIgnoreMouseEvents(false)
-    console.log(`[StealthHotkey] Window opacity: ${next}`)
-  })
-
-  // 5. Fine-tune opacity down (Cmd/Ctrl + Shift + Down)
-  globalShortcut.register('CommandOrControl+Shift+Down', () => {
-    if (win.isDestroyed()) return
-    const current = win.getOpacity()
-    const next = Math.max(0.15, Math.round((current - 0.15) * 100) / 100)
-    win.setOpacity(next)
-    savedOpacity = next
-    console.log(`[StealthHotkey] Window opacity: ${next}`)
-  })
+// Single-instance lock prevents duplicate Windows/Linux overlays fighting over global shortcuts & JSON stores
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
 }
 
-function createWindow(): void {
-  const appIcon = nativeImage.createFromPath(icon)
+let windowController: WindowController | null = null
+let settingsManager: SettingsManager | null = null
 
-  // Calculate dynamic initial height based on laptop screen work area (approx 75% height)
-  const primaryDisplay = screen.getPrimaryDisplay()
-  const { height: workAreaHeight } = primaryDisplay.workAreaSize
-  const initialHeight = Math.max(550, Math.min(700, Math.floor(workAreaHeight * 0.95)))
-
-  // Create the browser window with screen share protection
-  mainWindow = new BrowserWindow({
-    width: 620,
-    height: initialHeight,
-    minWidth: 380,
-    minHeight: 500,
-    show: false,
-    autoHideMenuBar: true,
-    frame: false, // Frameless for custom title bar
-    transparent: false,
-    alwaysOnTop: false, // Set explicitly below with proper level
-    skipTaskbar: false,
-    resizable: true,
-    icon: appIcon,
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      contextIsolation: true,
-      nodeIntegration: false
-    }
-  })
-
-  // ─── PROFESSIONAL OVERLAY PANEL PATTERN ───
-  // Same approach used by Parakeet AI, Loom, Discord overlays, etc.
-  // Uses OS-level compositor layering instead of basic floating.
-  if (process.platform === 'darwin') {
-    // macOS: screen-saver level stays above EVERYTHING including fullscreen apps
-    mainWindow.setAlwaysOnTop(true, 'screen-saver')
-    // Visible on ALL macOS Spaces/Desktops, including fullscreen spaces
-    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-    // Prevent macOS from treating this as a fullscreen-capable window
-    mainWindow.setFullScreenable(false)
-  } else {
-    // Windows: screen-saver level sets HWND_TOPMOST at the highest tier
-    mainWindow.setAlwaysOnTop(true, 'screen-saver')
+app.on('second-instance', () => {
+  if (!windowController) return
+  if (windowController.isStealthHidden()) {
+    windowController.toggleStealthVisibility()
   }
-
-  // Enable screen share protection - hides window from screen capture (Zoom, Teams, Meet)
-  mainWindow.setContentProtection(true)
-
-  mainWindow.on('ready-to-show', () => {
-    if (process.platform === 'win32' && !appIcon.isEmpty()) {
-      mainWindow?.setIcon(appIcon)
-    }
-    mainWindow?.showInactive()
-    // Re-verify content protection whenever window is shown
-    mainWindow?.setContentProtection(true)
-  })
-
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
-    return { action: 'deny' }
-  })
-
-  // Initialize IPC handlers
-  initializeIpcHandlers(mainWindow)
-
-  // Setup stealth global shortcuts
-  setupGlobalStealthShortcuts(mainWindow)
-
-  // Grant microphone permissions
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    const allowedPermissions = ['media', 'mediaKeySystem', 'audioCapture']
-    if (allowedPermissions.includes(permission)) {
-      callback(true)
-    } else {
-      callback(false)
-    }
-  })
-
-  // HMR for renderer base on electron-vite cli.
-  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  const dash = windowController.getDashboardWindow()
+  if (dash) {
+    if (dash.isMinimized()) dash.restore()
+    dash.show()
+    dash.focus()
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    windowController.openDashboard()
   }
-}
+})
 
-// This method will be called when Electron has finished initialization
 app.whenReady().then(() => {
-  // Set app user model id for windows
-  electronApp.setAppUserModelId('com.interview-copilot')
+  if (!gotSingleInstanceLock) return
+  // Must match electron-builder.yml appId for Windows toast grouping & taskbar identity
+  electronApp.setAppUserModelId('com.interview-copilot.app')
 
-  // Default open or close DevTools by F12 in development
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
 
-  createWindow()
+  settingsManager = new SettingsManager()
+  const initial = settingsManager.getSettings()
 
-  app.on('activate', function () {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  windowController = new WindowController({
+    onToggleCapture: () => {
+      windowController?.getOverlayWindow()?.webContents.send('trigger-toggle-capture')
+    },
+    onTriggerScreenshot: () => {
+      windowController?.getOverlayWindow()?.webContents.send('trigger-screenshot-solve')
+    },
+    onRegionSelected: (bounds, rawImage) => {
+      windowController?.broadcast('region-selected', { bounds, rawImage })
+    },
+    onRegionCanceled: () => {
+      windowController?.broadcast('region-canceled')
+    },
+    onPreviewAnalyze: (data) => {
+      windowController?.closeScreenPreview()
+      windowController?.getOverlayWindow()?.webContents.send('preview-analyze-confirmed', data)
+    },
+    onPreviewDismiss: () => {
+      windowController?.closeScreenPreview()
+    },
+    onQuit: () => {
+      windowController?.setQuitting(true)
+      app.quit()
+    }
+  })
+
+  // Apply Dock icon preference on macOS
+  if (initial.hideDockIcon) {
+    windowController.applyDockVisibility(true)
+  }
+
+  // Grant microphone & display-capture permissions
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    const allowed = ['media', 'mediaKeySystem', 'audioCapture', 'display-capture']
+    callback(allowed.includes(permission))
+  })
+
+  // Configure display media loopback handler (macOS 14.2+ Core Audio Tap + Windows WASAPI)
+  const configureDisplayMediaHandler = (): void => {
+    const useSystemPicker = Boolean(settingsManager?.getSettings().audioConfig.useSystemPicker)
+    session.defaultSession.setDisplayMediaRequestHandler(
+      async (_request, callback) => {
+        try {
+          const sources = await desktopCapturer.getSources({ types: ['screen'] })
+          if (sources.length === 0) {
+            callback({})
+            return
+          }
+          const preferredId = settingsManager?.getSettings().audioConfig.systemSourceId
+          const chosen = sources.find((s) => s.id === preferredId) || sources[0]
+          callback({
+            video: chosen,
+            audio: 'loopback'
+          })
+        } catch {
+          callback({})
+        }
+      },
+      { useSystemPicker: process.platform === 'darwin' ? useSystemPicker : false }
+    )
+  }
+  configureDisplayMediaHandler()
+
+  windowController.createOverlayWindow(initial.windowOpacity, initial.alwaysOnTop)
+  if (initial.hideDockIcon) {
+    windowController.applyDockVisibility(true)
+  }
+  windowController.setupTray()
+
+  // Recover overlay bounds, DWM content protection, and shortcuts on DPI changes or sleep/wake
+  screen.on('display-metrics-changed', () => {
+    windowController?.reapplyPlatformProtections()
+  })
+  screen.on('display-removed', () => {
+    windowController?.ensureOverlayOnScreen()
+  })
+  powerMonitor.on('suspend', () => {
+    logService.log('info', 'Power', 'System entering suspend')
+    windowController?.broadcast('system-power-event', 'suspend')
+  })
+  powerMonitor.on('resume', () => {
+    logService.log('info', 'Power', 'System resumed — reapplying protections and shortcuts')
+    windowController?.reapplyPlatformProtections()
+    const currentShortcuts = settingsManager?.getSettings().shortcuts
+    if (currentShortcuts) {
+      shortcutManager.registerAll(currentShortcuts)
+    }
+    windowController?.broadcast('system-power-event', 'resume')
+  })
+
+  initializeIpcHandlers(windowController, settingsManager, configureDisplayMediaHandler)
+
+  shortcutManager.setHandlers({
+    screenshotSolve: () => {
+      windowController?.getOverlayWindow()?.webContents.send('trigger-screenshot-solve')
+    },
+    stealthClear: () => {
+      windowController?.getOverlayWindow()?.webContents.send('trigger-stealth-clear')
+    },
+    toggleVisibility: () => {
+      windowController?.toggleStealthVisibility()
+    },
+    opacityUp: () => {
+      const next = windowController?.adjustOpacity(0.15)
+      if (next !== undefined) {
+        settingsManager?.setSetting('windowOpacity', next)
+        windowController?.broadcast('settings-updated', settingsManager?.getSettings())
+      }
+    },
+    opacityDown: () => {
+      const next = windowController?.adjustOpacity(-0.15)
+      if (next !== undefined) {
+        settingsManager?.setSetting('windowOpacity', next)
+        windowController?.broadcast('settings-updated', settingsManager?.getSettings())
+      }
+    },
+    toggleClickThrough: () => {
+      if (!windowController) return
+      windowController.setClickThrough(!windowController.isClickThrough(), true)
+    },
+    toggleCapture: () => {
+      windowController?.getOverlayWindow()?.webContents.send('trigger-toggle-capture')
+    },
+    openDashboard: () => {
+      windowController?.openDashboard()
+    }
+  })
+
+  const regResult = shortcutManager.registerAll(initial.shortcuts)
+  if (!regResult.success) {
+    logService.log('warn', 'Shortcuts', regResult.error || 'Some shortcuts failed to register')
+  }
+
+  logService.log('success', 'System', `Interview Copilot v${app.getVersion()} started`)
+
+  app.on('activate', () => {
+    if (!windowController?.getOverlayWindow()) {
+      const cur = settingsManager?.getSettings()
+      windowController?.createOverlayWindow(cur?.windowOpacity ?? 1, cur?.alwaysOnTop ?? true)
+    } else {
+      windowController?.getOverlayWindow()?.showInactive()
+    }
   })
 })
 
-// Quit when all windows are closed (including macOS — fully exit on close)
 app.on('window-all-closed', () => {
-  globalShortcut.unregisterAll()
+  shortcutManager.unregisterAll()
   cleanupIpcHandlers()
+  windowController?.destroyAll()
   app.quit()
 })
 
-// Cleanup on quit
 app.on('before-quit', () => {
-  globalShortcut.unregisterAll()
+  windowController?.setQuitting(true)
+  shortcutManager.unregisterAll()
   cleanupIpcHandlers()
+  windowController?.destroyAll()
 })

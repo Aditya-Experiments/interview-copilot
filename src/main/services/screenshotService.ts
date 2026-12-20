@@ -1,49 +1,52 @@
-import { BrowserWindow, desktopCapturer, screen } from 'electron'
+import { BrowserWindow, desktopCapturer, nativeImage, screen } from 'electron'
+import { CropBounds, ScreenshotResult } from '../../shared/types'
 
-export interface ScreenshotResult {
-  success: boolean
-  imageData?: string // base64 data URL
-  error?: string
+export interface OpacityController {
+  isStealthHidden(): boolean
+  getLogicalOpacity(): number
 }
 
 /**
- * Service to capture screenshots of the active screen or window
+ * Captures full displays, cropped DPI-scaled regions, or fallback windows.
+ * Uses OpacityController so triggering capture while stealth-hidden never clobbers saved opacity to 0.
  */
 export class ScreenshotService {
   private appWindow?: BrowserWindow
   private appWindowTitle?: string
+  private opacityController?: OpacityController
 
-  constructor(appWindow?: BrowserWindow) {
+  constructor(appWindow?: BrowserWindow, opacityController?: OpacityController) {
     this.appWindow = appWindow
-    if (appWindow) {
+    this.opacityController = opacityController
+    if (appWindow && !appWindow.isDestroyed()) {
       this.appWindowTitle = appWindow.getTitle()
     }
   }
 
   public setWindow(appWindow: BrowserWindow): void {
     this.appWindow = appWindow
-    this.appWindowTitle = appWindow.getTitle()
+    if (!appWindow.isDestroyed()) {
+      this.appWindowTitle = appWindow.getTitle()
+    }
   }
 
-  /**
-   * Captures the screen currently viewed by the user.
-   * Temporarily fades out the Copilot window so it does not obstruct interview questions underneath.
-   * @returns Base64 encoded image data URL
-   */
+  public setOpacityController(controller: OpacityController): void {
+    this.opacityController = controller
+  }
+
   async captureActiveWindow(): Promise<ScreenshotResult> {
     const win = this.appWindow && !this.appWindow.isDestroyed() ? this.appWindow : null
-    let prevOpacity = 1
+    const wasHidden = this.opacityController?.isStealthHidden() ?? false
+    const logicalOpacity = this.opacityController?.getLogicalOpacity() ?? (win?.getOpacity() || 1)
+    let fadedOut = false
 
     try {
-      // 1. Temporarily make Copilot transparent so questions underneath are fully visible to vision AI
-      if (win) {
-        prevOpacity = win.getOpacity()
+      if (win && !wasHidden && win.getOpacity() > 0) {
+        fadedOut = true
         win.setOpacity(0)
-        // Wait 80ms for OS compositor (macOS WindowServer / DWM) to repaint background without Copilot
         await new Promise((resolve) => setTimeout(resolve, 80))
       }
 
-      // 2. Identify the target display (the display containing the Copilot app or cursor)
       const targetDisplay = win
         ? screen.getDisplayMatching(win.getBounds())
         : screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) || screen.getPrimaryDisplay()
@@ -52,9 +55,6 @@ export class ScreenshotService {
       const captureWidth = Math.round(targetDisplay.bounds.width * scaleFactor)
       const captureHeight = Math.round(targetDisplay.bounds.height * scaleFactor)
 
-      console.log(`[ScreenshotService] Capturing screen for display: ${targetDisplay.id} (${captureWidth}x${captureHeight})`)
-
-      // 3. Capture screen sources directly - captures what is ACTUALLY in front of user's eyes
       const screenSources = await desktopCapturer.getSources({
         types: ['screen'],
         thumbnailSize: { width: captureWidth, height: captureHeight },
@@ -62,13 +62,9 @@ export class ScreenshotService {
       })
 
       if (screenSources.length > 0) {
-        // Find matching display or fall back to primary screen
         const matchingSource =
-          screenSources.find((s) => s.display_id === targetDisplay.id.toString()) ||
-          screenSources[0]
-
-        if (matchingSource && matchingSource.thumbnail && !matchingSource.thumbnail.isEmpty()) {
-          console.log(`[ScreenshotService] Successfully captured screen: ${matchingSource.name}`)
+          screenSources.find((s) => s.display_id === targetDisplay.id.toString()) || screenSources[0]
+        if (matchingSource?.thumbnail && !matchingSource.thumbnail.isEmpty()) {
           return {
             success: true,
             imageData: matchingSource.thumbnail.toDataURL()
@@ -76,17 +72,15 @@ export class ScreenshotService {
         }
       }
 
-      // 4. Fallback if screen sources are empty: Query individual windows
-      console.warn('[ScreenshotService] Screen sources empty, falling back to window capture...')
+      // Fallback: capture individual non-chat, non-copilot window
       const windowSources = await desktopCapturer.getSources({
         types: ['window'],
         thumbnailSize: { width: 1920, height: 1080 },
         fetchWindowIcons: false
       })
 
-      // Exclude Copilot app and electron devtools
       const winTitle = this.appWindowTitle?.toLowerCase() || ''
-      const filteredSources = windowSources.filter((s) => {
+      const filtered = windowSources.filter((s) => {
         const name = s.name.toLowerCase()
         return (
           !name.includes('interview copilot') &&
@@ -95,90 +89,66 @@ export class ScreenshotService {
           (!winTitle || !name.includes(winTitle))
         )
       })
-
-      // Exclude background chat and media apps (WhatsApp, Telegram, Discord, Slack, Spotify, etc.)
-      const nonChatSources = filteredSources.filter((s) => {
+      const nonChat = filtered.filter((s) => {
         const name = s.name.toLowerCase()
-        return (
-          !name.includes('whatsapp') &&
-          !name.includes('telegram') &&
-          !name.includes('discord') &&
-          !name.includes('slack') &&
-          !name.includes('spotify')
+        return !['whatsapp', 'telegram', 'discord', 'slack', 'spotify'].some((k) =>
+          name.includes(k)
         )
       })
+      const browserKeywords = ['chrome', 'edge', 'firefox', 'safari', 'opera', 'brave', 'leetcode', 'interview', 'test']
+      const best =
+        nonChat.find((s) => browserKeywords.some((k) => s.name.toLowerCase().includes(k))) ||
+        nonChat[0] ||
+        filtered[0]
 
-      // Prioritize active browsers or test portals
-      const browserKeywords = ['chrome', 'edge', 'firefox', 'safari', 'opera', 'brave', 'interview', 'test', 'practice']
-      const bestCandidate =
-        nonChatSources.find((s) => {
-          const name = s.name.toLowerCase()
-          return browserKeywords.some((k) => name.includes(k))
-        }) ||
-        nonChatSources[0] ||
-        filteredSources[0]
-
-      if (bestCandidate && bestCandidate.thumbnail && !bestCandidate.thumbnail.isEmpty()) {
-        console.log(`[ScreenshotService] Captured fallback window: ${bestCandidate.name}`)
+      if (best?.thumbnail && !best.thumbnail.isEmpty()) {
         return {
           success: true,
-          imageData: bestCandidate.thumbnail.toDataURL()
+          imageData: best.thumbnail.toDataURL()
         }
       }
 
-      return {
-        success: false,
-        error: 'No active display or window found to capture.'
-      }
+      return { success: false, error: 'No active display or window found to capture.' }
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred'
-      console.error('[ScreenshotService] Screenshot capture error:', errorMessage)
       return {
         success: false,
-        error: errorMessage
+        error: error instanceof Error ? error.message : 'Unknown error occurred'
       }
     } finally {
-      // Always restore Copilot window opacity immediately
-      if (win && !win.isDestroyed()) {
-        win.setOpacity(prevOpacity)
+      if (win && !win.isDestroyed() && fadedOut && !wasHidden) {
+        win.setOpacity(Math.max(0.15, Math.min(1, logicalOpacity)))
       }
     }
   }
 
   /**
-   * Captures a specific window by name
+   * Crops a previously captured display data URL using DPI-aware bounds.
    */
-  async captureWindowByName(windowName: string): Promise<ScreenshotResult> {
+  cropImageData(imageData: string, bounds: CropBounds): ScreenshotResult {
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['window'],
-        thumbnailSize: { width: 1920, height: 1080 },
-        fetchWindowIcons: false
-      })
+      const img = nativeImage.createFromDataURL(imageData)
+      if (img.isEmpty()) {
+        return { success: false, error: 'Captured image buffer was empty.' }
+      }
+      const size = img.getSize()
+      const scale = bounds.scaleFactor || 1
 
-      const matchingSource = sources.find((source) =>
-        source.name.toLowerCase().includes(windowName.toLowerCase())
-      )
+      const x = Math.max(0, Math.min(size.width - 1, Math.round(bounds.x * scale)))
+      const y = Math.max(0, Math.min(size.height - 1, Math.round(bounds.y * scale)))
+      const width = Math.max(1, Math.min(size.width - x, Math.round(bounds.width * scale)))
+      const height = Math.max(1, Math.min(size.height - y, Math.round(bounds.height * scale)))
 
-      if (!matchingSource || !matchingSource.thumbnail) {
-        return {
-          success: false,
-          error: `Window "${windowName}" not found`
-        }
+      if (width < 10 || height < 10) {
+        return { success: false, canceled: true, error: 'Selected region was too small.' }
       }
 
-      return {
-        success: true,
-        imageData: matchingSource.thumbnail.toDataURL()
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred'
-      console.error('[ScreenshotService] Error capturing window by name:', errorMessage)
+      const cropped = img.crop({ x, y, width, height })
+      return { success: true, imageData: cropped.toDataURL() }
+    } catch (err) {
       return {
         success: false,
-        error: errorMessage
+        error: err instanceof Error ? err.message : 'Failed to crop screenshot'
       }
     }
   }
 }
-

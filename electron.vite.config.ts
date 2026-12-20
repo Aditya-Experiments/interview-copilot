@@ -12,14 +12,23 @@ export default defineConfig({
   renderer: {
     resolve: {
       alias: {
-        '@renderer': resolve('src/renderer/src')
+        '@renderer': resolve('src/renderer/src'),
+        '@shared': resolve('src/shared')
       }
     },
     plugins: [react()],
     build: {
       minify: 'esbuild',
       cssMinify: true,
-      target: 'esnext'
+      target: 'esnext',
+      rollupOptions: {
+        input: {
+          index: resolve(__dirname, 'src/renderer/index.html'),
+          dashboard: resolve(__dirname, 'src/renderer/dashboard.html'),
+          regionSelector: resolve(__dirname, 'src/renderer/region-selector.html'),
+          screenPreview: resolve(__dirname, 'src/renderer/screen-preview.html')
+        }
+      }
     }
   }
 })

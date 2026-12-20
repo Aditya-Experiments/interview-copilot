@@ -1,13 +1,31 @@
-import { BrowserWindow, clipboard, desktopCapturer, ipcMain } from 'electron'
-import { AnswerEntry } from '../../preload/index'
+import { app, clipboard, desktopCapturer, ipcMain } from 'electron'
+import { randomUUID } from 'crypto'
+import {
+  AnswerEntry,
+  AppSettings,
+  CropBounds,
+  DocumentKind,
+  PracticeConfig,
+  ScreenPreviewData,
+  ShortcutConfig,
+  TranscriptEntry
+} from '../../shared/types'
+import { DeepgramService } from '../services/deepgramService'
 import { HistoryManager } from '../services/historyManager'
+import { LocalKnowledgeBase } from '../services/knowledgeBase'
+import { logService } from '../services/logService'
 import { OpenAIService } from '../services/openaiService'
+import { permissionService } from '../services/permissionService'
+import { PracticeService } from '../services/practiceService'
 import { QuestionDetector } from '../services/questionDetector'
 import { ScreenshotService } from '../services/screenshotService'
-import { AppSettings, SettingsManager } from '../services/settingsManager'
+import { SettingsManager } from '../services/settingsManager'
+import { SessionManager } from '../services/sessionManager'
+import { shortcutManager } from '../services/shortcutManager'
+import { updateService } from '../services/updateService'
 import { VisionService } from '../services/visionService'
 import { WhisperService } from '../services/whisperService'
-import { DeepgramService } from '../services/deepgramService'
+import { WindowController } from '../services/windowController'
 
 let whisperService: WhisperService | null = null
 let deepgramService: DeepgramService | null = null
@@ -16,143 +34,349 @@ let openaiService: OpenAIService | null = null
 let questionDetector: QuestionDetector | null = null
 let settingsManager: SettingsManager | null = null
 let historyManager: HistoryManager | null = null
+let sessionManager: SessionManager | null = null
+let knowledgeBase: LocalKnowledgeBase | null = null
+let practiceService: PracticeService | null = null
 let screenshotService: ScreenshotService | null = null
-let visionService: VisionService | null = null
-let mainWindow: BrowserWindow | null = null
+let windowController: WindowController | null = null
+let reconfigureDisplayMedia: (() => void) | null = null
+
 let isCapturing = false
 let utteranceDebounceTimer: NodeJS.Timeout | null = null
+let activeVisionAbort: AbortController | null = null
+let lastQuestionStartTime = 0
+let unsubLogs: (() => void) | null = null
+let unsubUpdates: (() => void) | null = null
 
 export function sendAppLog(
   level: 'info' | 'warn' | 'error' | 'success',
   source: string,
   message: string
 ): void {
-  mainWindow?.webContents.send('app-log', {
-    id: `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-    timestamp: Date.now(),
-    level,
-    source,
-    message
-  })
+  logService.log(level, source, message)
 }
 
-export function initializeIpcHandlers(window: BrowserWindow): void {
-  mainWindow = window
-  settingsManager = new SettingsManager()
-  historyManager = new HistoryManager()
-  questionDetector = new QuestionDetector()
+function resolveContext(query: string): string {
+  const settings = settingsManager?.getSettings()
+  if (!settings) return ''
+  if (settings.activeProfileId && knowledgeBase) {
+    return knowledgeBase.buildContextSnippet(
+      settings.activeProfileId,
+      query,
+      settings.resumeDescription
+    )
+  }
+  return settings.resumeDescription || ''
+}
 
-  // Settings handlers
-  ipcMain.handle('get-settings', () => {
-    return settingsManager?.getSettings()
-  })
+function buildOpenAIConfig(settings: AppSettings) {
+  return {
+    groqApiKeys: settings.groqApiKeys,
+    geminiApiKeys: settings.geminiApiKeys,
+    openaiApiKeys: settings.openaiApiKeys,
+    customApiKeys: settings.customApiKeys,
+    customBaseUrl: settings.customBaseUrl,
+    customModel: settings.customModel,
+    apiKey: settings.openaiApiKey,
+    groqApiKey: settings.groqApiKey,
+    geminiApiKey: settings.geminiApiKey,
+    model: settings.openaiModel,
+    openaiModel: settings.openaiModel,
+    groqModel: settings.groqModel,
+    geminiModel: settings.geminiModel,
+    resumeDescription: settings.resumeDescription,
+    llmProvider: settings.llmProvider,
+    visionProvider: settings.visionProvider,
+    codingLanguage: settings.codingLanguage,
+    contextResolver: resolveContext
+  }
+}
 
-  ipcMain.handle('update-settings', (_event, updates: Partial<AppSettings>) => {
-    settingsManager?.updateSettings(updates)
-
-    // Reset vision service and update openai service if API keys or models changed
-    if (
-      updates.groqApiKeys !== undefined ||
-      updates.geminiApiKeys !== undefined ||
-      updates.openaiApiKeys !== undefined ||
-      updates.openaiApiKey !== undefined ||
-      updates.openaiModel !== undefined ||
-      updates.groqModel !== undefined ||
-      updates.geminiModel !== undefined ||
-      updates.llmProvider !== undefined ||
-      updates.visionProvider !== undefined ||
-      updates.resumeDescription !== undefined ||
-      updates.codingLanguage !== undefined
-    ) {
-      visionService = null
-      if (openaiService) {
-        openaiService.updateConfig({
-          groqApiKeys: updates.groqApiKeys,
-          geminiApiKeys: updates.geminiApiKeys,
-          openaiApiKeys: updates.openaiApiKeys,
-          apiKey: updates.openaiApiKey,
-          model: updates.openaiModel,
-          openaiModel: updates.openaiModel,
-          groqModel: updates.groqModel,
-          geminiModel: updates.geminiModel,
-          resumeDescription: updates.resumeDescription,
-          llmProvider: updates.llmProvider,
-          visionProvider: updates.visionProvider,
-          codingLanguage: updates.codingLanguage
+/**
+ * Single factory ensuring OpenAIService always has fresh keys and consistent listeners
+ * whether triggered by audio capture, screenshot solving, or mock practice.
+ */
+function ensureOpenAIService(settings: AppSettings): OpenAIService {
+  const cfg = buildOpenAIConfig(settings)
+  if (!openaiService) {
+    openaiService = new OpenAIService(cfg)
+    openaiService.on(
+      'questionConfirmed',
+      (ctx: { question: string; category?: string; isContinuation?: boolean }) => {
+        windowController?.broadcast('question-detected', {
+          text: ctx.question,
+          category: ctx.category || 'conceptual',
+          confidence: 1.0,
+          questionType: 'direct',
+          isContinuation: ctx.isContinuation
         })
       }
+    )
+    openaiService.on('stream', (chunk: string) => {
+      windowController?.broadcast('answer-stream', chunk)
+    })
+    openaiService.on('warn', (warnMsg: string) => {
+      sendAppLog('warn', 'Failover', warnMsg)
+    })
+    openaiService.on('complete', (answer: string, meta?: { engine?: string }) => {
+      const latencyMs = lastQuestionStartTime > 0 ? Date.now() - lastQuestionStartTime : undefined
+      lastQuestionStartTime = 0
+      sendAppLog(
+        'success',
+        'AI',
+        `Generated answer (${answer.length} chars${meta?.engine ? `, ${meta.engine}` : ''}${latencyMs ? `, ${latencyMs}ms` : ''})`
+      )
+      windowController?.broadcast('answer-complete', answer, {
+        latencyMs,
+        engine: meta?.engine
+      })
+    })
+  } else {
+    openaiService.updateConfig(cfg)
+  }
+  return openaiService
+}
+
+async function performScreenshotAnalysis(
+  imageData: string
+): Promise<{
+  success: boolean
+  isQuestion?: boolean
+  questionText?: string
+  questionType?: 'leetcode' | 'system-design' | 'other'
+  error?: string
+  message?: string
+}> {
+  const settings = settingsManager?.getSettings()
+  if (!settings || !settingsManager?.hasApiKeys()) {
+    const msg = 'API key not configured. Please add an API key in Settings.'
+    windowController?.broadcast('answer-error', msg)
+    return { success: false, error: msg }
+  }
+
+  activeVisionAbort?.abort()
+  activeVisionAbort = new AbortController()
+  const signal = activeVisionAbort.signal
+
+  try {
+    interface VisionAttempt {
+      provider: 'groq' | 'gemini' | 'openai' | 'custom'
+      key: string
+      model: string
+      baseURL?: string
+    }
+    const attempts: VisionAttempt[] = []
+    const groqKey = settings.groqApiKeys[0] || ''
+    const geminiKey = settings.geminiApiKeys[0] || ''
+    const openaiKey = settings.openaiApiKeys[0] || ''
+    const customReady = Boolean(settings.customBaseUrl.trim() && settings.customModel.trim())
+
+    const byProvider: Record<VisionAttempt['provider'], VisionAttempt | null> = {
+      groq: groqKey
+        ? { provider: 'groq', key: groqKey, model: settings.groqModel || 'qwen/qwen3.8-27b' }
+        : null,
+      gemini: geminiKey
+        ? { provider: 'gemini', key: geminiKey, model: settings.geminiModel || 'gemini-3.8-flash' }
+        : null,
+      openai: openaiKey
+        ? { provider: 'openai', key: openaiKey, model: settings.openaiModel || 'gpt-4o-mini' }
+        : null,
+      custom: customReady
+        ? {
+            provider: 'custom',
+            key: settings.customApiKeys[0] || 'local',
+            model: settings.customModel,
+            baseURL: settings.customBaseUrl
+          }
+        : null
     }
 
-    // Apply window settings immediately — use overlay panel pattern
-    if (updates.alwaysOnTop !== undefined && mainWindow) {
-      if (updates.alwaysOnTop) {
-        mainWindow.setAlwaysOnTop(true, 'screen-saver')
-        if (process.platform === 'darwin') {
-          mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    const order: VisionAttempt['provider'][] =
+      settings.visionProvider === 'groq'
+        ? ['groq', 'gemini', 'openai', 'custom']
+        : settings.visionProvider === 'openai'
+          ? ['openai', 'gemini', 'groq', 'custom']
+          : settings.visionProvider === 'custom'
+            ? ['custom', 'gemini', 'groq', 'openai']
+            : ['gemini', 'groq', 'openai', 'custom']
+
+    for (const p of order) {
+      const a = byProvider[p]
+      if (a) attempts.push(a)
+    }
+
+    if (attempts.length === 0) {
+      const errorMsg =
+        'Screenshot solving requires a vision-capable AI key (Gemini, Groq, OpenAI, or Custom endpoint).'
+      windowController?.broadcast('answer-error', errorMsg)
+      return { success: false, error: errorMsg }
+    }
+
+    const llm = ensureOpenAIService(settings)
+    lastQuestionStartTime = Date.now()
+    sendAppLog('info', 'Vision', `Analyzing screenshot with ${attempts[0].provider.toUpperCase()}...`)
+
+    let analysis: Awaited<ReturnType<VisionService['analyzeScreenshot']>> | null = null
+    let lastErr: unknown = null
+
+    for (const attempt of attempts) {
+      if (signal.aborted) return { success: false, error: 'Analysis canceled' }
+      try {
+        const vision = new VisionService({
+          provider: attempt.provider,
+          apiKey: attempt.key,
+          model: attempt.model,
+          baseURL: attempt.baseURL
+        })
+        analysis = await vision.analyzeScreenshot(imageData, signal)
+        break
+      } catch (err: any) {
+        if (signal.aborted || err?.name === 'AbortError') {
+          return { success: false, error: 'Analysis canceled' }
         }
-      } else {
-        mainWindow.setAlwaysOnTop(false)
-        if (process.platform === 'darwin') {
-          mainWindow.setVisibleOnAllWorkspaces(false)
-        }
+        lastErr = err
+        sendAppLog('warn', 'Vision', `${attempt.provider} vision failed: ${err?.message || 'error'}. Trying fallback...`)
       }
     }
-    if (updates.windowOpacity !== undefined && mainWindow) {
-      mainWindow.setOpacity(updates.windowOpacity)
+
+    if (!analysis) {
+      throw lastErr || new Error('Screenshot analysis failed on all configured providers')
     }
 
-    return settingsManager?.getSettings()
+    if (analysis.isQuestion || (analysis.confidence ?? 0) >= 0.3) {
+      const questionText = analysis.questionText?.trim() || 'Interview question from screenshot'
+      windowController?.broadcast('question-detected-from-image', {
+        text: questionText,
+        questionType: analysis.questionType || 'other',
+        confidence: analysis.confidence
+      })
+      await llm.generateSolutionFromImage(
+        imageData,
+        analysis.questionText && analysis.questionText.trim().length > 10
+          ? questionText
+          : undefined,
+        analysis.questionType || 'other',
+        signal
+      )
+      return {
+        success: true,
+        isQuestion: true,
+        questionText,
+        questionType: analysis.questionType || 'other'
+      }
+    }
+
+    const message =
+      'No interview question detected in the screenshot. Make sure the prompt is clearly framed and try again.'
+    windowController?.broadcast('screenshot-no-question', { message })
+    return { success: true, isQuestion: false, message }
+  } catch (err: any) {
+    if (signal.aborted || err?.name === 'AbortError') {
+      return { success: false, error: 'Analysis canceled' }
+    }
+    const msg = err instanceof Error ? err.message : 'Failed to analyze screenshot'
+    sendAppLog('error', 'Vision', msg)
+    windowController?.broadcast('answer-error', msg)
+    return { success: false, error: msg }
+  } finally {
+    if (activeVisionAbort?.signal === signal) {
+      activeVisionAbort = null
+    }
+  }
+}
+
+export function initializeIpcHandlers(
+  controller: WindowController,
+  manager: SettingsManager,
+  onDisplayMediaConfigChanged?: () => void
+): void {
+  windowController = controller
+  settingsManager = manager
+  reconfigureDisplayMedia = onDisplayMediaConfigChanged || null
+  historyManager = new HistoryManager()
+  sessionManager = new SessionManager()
+  knowledgeBase = new LocalKnowledgeBase()
+  practiceService = new PracticeService()
+  questionDetector = new QuestionDetector()
+  screenshotService = new ScreenshotService(controller.getOverlayWindow() || undefined, controller)
+
+  // Forward all redacted logs to both windows
+  unsubLogs = logService.subscribe((entry) => {
+    windowController?.broadcast('app-log', entry)
+  })
+  unsubUpdates = updateService.subscribe((state) => {
+    windowController?.broadcast('update-state', state)
   })
 
-  ipcMain.handle('has-api-keys', () => {
-    return settingsManager?.hasApiKeys()
+  // ─── Settings & App Info ───
+  ipcMain.handle('get-settings', () => settingsManager?.getSettings())
+  ipcMain.handle('get-settings-snapshot', () => settingsManager?.getSnapshot())
+
+  ipcMain.handle('update-settings', (_event, updates: Partial<AppSettings>) => {
+    const prev = settingsManager?.getSettings()
+    const next = settingsManager!.updateSettings(updates)
+
+    if (openaiService) {
+      openaiService.updateConfig(buildOpenAIConfig(next))
+    }
+
+    if (updates.alwaysOnTop !== undefined) {
+      windowController?.setAlwaysOnTop(next.alwaysOnTop)
+    }
+    if (updates.windowOpacity !== undefined) {
+      windowController?.setOpacity(next.windowOpacity)
+    }
+    if (updates.hideDockIcon !== undefined) {
+      windowController?.applyDockVisibility(next.hideDockIcon)
+    }
+    if (
+      updates.audioConfig?.useSystemPicker !== undefined &&
+      updates.audioConfig.useSystemPicker !== prev?.audioConfig.useSystemPicker
+    ) {
+      reconfigureDisplayMedia?.()
+    }
+    if (updates.autoStart !== undefined && app.isPackaged) {
+      try {
+        app.setLoginItemSettings({ openAtLogin: Boolean(next.autoStart) })
+      } catch {
+        // unsupported on some Linux setups
+      }
+    }
+
+    windowController?.broadcast('settings-updated', next)
+    return next
   })
 
-  // Fetch AI models (Groq, Gemini & OpenAI)
+  ipcMain.handle('has-api-keys', () => settingsManager?.hasApiKeys() ?? false)
+  ipcMain.handle('get-app-version', () => app.getVersion())
+
   ipcMain.handle('fetch-openai-models', async (_event, apiKey: string) => {
     try {
-      if (!apiKey || apiKey.trim().length === 0) {
-        throw new Error('API key is required')
-      }
+      const trimmedKey = (apiKey || '').trim()
+      if (!trimmedKey) throw new Error('API key is required')
 
-      const trimmedKey = apiKey.trim()
-
-      // Handle Groq API Keys (starts with gsk_)
       if (trimmedKey.startsWith('gsk_')) {
-        const defaultGroqModels = [
-          { id: 'qwen/qwen3.8-27b', name: 'Qwen 3.8 27B (Groq LPU - Ultra Fast ~150ms - Recommended)' },
-          { id: 'openai/gpt-oss-20b', name: 'GPT-OSS 20B (Groq LPU - Fast)' },
-          { id: 'openai/gpt-oss-120b', name: 'GPT-OSS 120B (Groq LPU - Reasoning)' },
+        const defaults = [
+          { id: 'qwen/qwen3.8-27b', name: 'Qwen 3.8 27B (Groq LPU)' },
+          { id: 'openai/gpt-oss-20b', name: 'GPT-OSS 20B (Groq LPU)' },
+          { id: 'openai/gpt-oss-120b', name: 'GPT-OSS 120B (Groq Reasoning)' },
           { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B Versatile' },
           { id: 'llama-3.1-8b-instant', name: 'Llama 3.1 8B Instant' }
         ]
-
         try {
           const OpenAI = (await import('openai')).default
-          const client = new OpenAI({
-            apiKey: trimmedKey,
-            baseURL: 'https://api.groq.com/openai/v1'
-          })
-          const response = await client.models.list()
-          const groqModels = response.data
-            .filter((m) => !m.id.includes('whisper') && !m.id.includes('prompt-guard') && !m.id.includes('orpheus'))
+          const client = new OpenAI({ apiKey: trimmedKey, baseURL: 'https://api.groq.com/openai/v1' })
+          const res = await client.models.list()
+          const filtered = res.data
+            .filter((m) => !m.id.includes('whisper') && !m.id.includes('prompt-guard'))
             .map((m) => ({ id: m.id, name: `${m.id} (Groq LPU)` }))
-          if (groqModels.length > 0) {
-            const priorityIds = ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant']
-            const top = priorityIds
-              .map((id) => groqModels.find((m) => m.id === id) || defaultGroqModels.find((m) => m.id === id)!)
-              .filter(Boolean)
-            const rest = groqModels.filter((m) => !priorityIds.includes(m.id))
-            return { success: true, models: [...top, ...rest] }
-          }
+          if (filtered.length > 0) return { success: true, models: filtered }
         } catch {
-          // Fall back to default Groq models
+          // fallback
         }
-
-        return { success: true, models: defaultGroqModels }
+        return { success: true, models: defaults }
       }
 
-      // Handle OpenAI / GitHub Models API Keys (sk-, ghp_, github_pat_)
       if (
         trimmedKey.startsWith('sk-') ||
         trimmedKey.startsWith('ghp_') ||
@@ -164,49 +388,31 @@ export function initializeIpcHandlers(window: BrowserWindow): void {
           apiKey: trimmedKey,
           baseURL: isGitHub ? 'https://models.inference.ai.azure.com' : undefined
         })
-        const defaultModels = isGitHub
-          ? [
-              { id: 'gpt-4o', name: 'GPT-4o (Flagship - Free on GitHub)' },
-              { id: 'gpt-4o-mini', name: 'GPT-4o Mini (Fast & Smart - Free on GitHub)' },
-              { id: 'o1-mini', name: 'o1-mini (Top Reasoning & LeetCode - Free on GitHub)' },
-              { id: 'o3-mini', name: 'o3-mini (Next-Gen Reasoning - Free on GitHub)' }
-            ]
-          : [
-              { id: 'gpt-4o-mini', name: 'GPT-4o Mini (OpenAI)' },
-              { id: 'gpt-4o', name: 'GPT-4o (OpenAI)' },
-              { id: 'o1-mini', name: 'o1-mini (OpenAI Reasoning)' },
-              { id: 'o3-mini', name: 'o3-mini (OpenAI Reasoning)' }
-            ]
-
         try {
-          const response = await client.models.list()
-          const chatModels = response.data
-            .filter((model) => model.id.includes('gpt') || model.id.startsWith('o1') || model.id.startsWith('o3'))
-            .map((model) => ({
-              id: model.id,
-              name: model.id
-            }))
-          if (chatModels.length > 0) {
-            return { success: true, models: chatModels }
-          }
+          const res = await client.models.list()
+          const models = res.data
+            .filter((m) => m.id.includes('gpt') || m.id.startsWith('o1') || m.id.startsWith('o3'))
+            .map((m) => ({ id: m.id, name: m.id }))
+          if (models.length > 0) return { success: true, models }
         } catch {
-          // Fall back to default models list
+          // fallback
         }
         return {
           success: true,
-          models: defaultModels
+          models: [
+            { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
+            { id: 'gpt-4o', name: 'GPT-4o' },
+            { id: 'o1-mini', name: 'o1-mini' },
+            { id: 'o3-mini', name: 'o3-mini' }
+          ]
         }
       }
 
-      // Handle Google Gemini API Keys
-      const defaultGeminiModels = [
-        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (Latest Model - High Quality & Multimodal)' },
-        { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Latest & Highest Free Limit)' },
-        { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite (Fast & Free)' },
-        { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite (Free)' },
-        { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash (Free)' }
+      const geminiDefaults = [
+        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+        { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
+        { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite' }
       ]
-
       try {
         const resp = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models?key=${trimmedKey}`
@@ -215,51 +421,36 @@ export function initializeIpcHandlers(window: BrowserWindow): void {
           const data = (await resp.json()) as {
             models?: Array<{ name: string; displayName?: string; supportedGenerationMethods?: string[] }>
           }
-          if (data.models && data.models.length > 0) {
-            const fetched = data.models
-              .filter((m) => m.name.includes('gemini') && m.supportedGenerationMethods?.includes('generateContent'))
-              .map((m) => {
-                const id = m.name.replace('models/', '')
-                return { id, name: m.displayName ? `${m.displayName} (${id})` : id }
-              })
-            if (fetched.length > 0) {
-              return { success: true, models: fetched }
-            }
-          }
+          const fetched = (data.models || [])
+            .filter((m) => m.name.includes('gemini') && m.supportedGenerationMethods?.includes('generateContent'))
+            .map((m) => {
+              const id = m.name.replace('models/', '')
+              return { id, name: m.displayName ? `${m.displayName} (${id})` : id }
+            })
+          if (fetched.length > 0) return { success: true, models: fetched }
         }
       } catch {
-        // Fall back to default
+        // fallback
       }
-
-      return { success: true, models: defaultGeminiModels }
+      return { success: true, models: geminiDefaults }
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to fetch models'
-      console.error('Error fetching AI models:', errorMessage)
-      return { success: false, error: errorMessage, models: [] }
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to fetch models',
+        models: []
+      }
     }
   })
 
-  // Audio capture handlers
+  // ─── Audio Capture ───
   ipcMain.handle('start-capture', async () => {
     const settings = settingsManager?.getSettings()
-
-    // Debug: Log active keys summary
-    const activeKeysSummary = [
-      settings?.groqApiKeys?.length ? `Groq (${settings.groqApiKeys.length})` : '',
-      settings?.geminiApiKeys?.length ? `Gemini (${settings.geminiApiKeys.length})` : '',
-      settings?.openaiApiKeys?.length ? `OpenAI (${settings.openaiApiKeys.length})` : '',
-      settings?.deepgramApiKeys?.length ? `Deepgram (${settings.deepgramApiKeys.length})` : ''
-    ].filter(Boolean).join(', ') || (settings?.openaiApiKey ? 'Legacy Key' : 'None')
-
-    console.log('API Keys configured:', activeKeysSummary)
-
     if (!settings || !settingsManager?.hasApiKeys()) {
       sendAppLog('error', 'System', 'API key not configured in Settings.')
-      throw new Error('API key not configured. Please add your Groq, Gemini, or OpenAI API key in Settings.')
+      throw new Error('API key not configured. Please add an API key in Settings.')
     }
 
     try {
-      // IMPORTANT: Clean up any existing services/listeners first to prevent duplicates
       if (activeSttService) {
         activeSttService.stop()
         activeSttService.removeAllListeners()
@@ -267,152 +458,103 @@ export function initializeIpcHandlers(window: BrowserWindow): void {
         whisperService = null
         deepgramService = null
       }
-      if (openaiService) {
-        openaiService.removeAllListeners()
-        openaiService = null
-      }
       questionDetector?.removeAllListeners()
 
-      // Select STT engine based on user preference (defaults to Groq Whisper)
-      const requestedStt = settings.sttProvider || 'groq'
-      const pauseThreshold = Math.max(1200, settings.pauseThreshold || 1500)
-      const groqKey = (settings.groqApiKeys && settings.groqApiKeys[0]) || settings.groqApiKey || ''
-      const openaiKey = (settings.openaiApiKeys && settings.openaiApiKeys[0]) || (settings.openaiApiKey?.startsWith('sk-') ? settings.openaiApiKey : '')
-      const geminiKey = (settings.geminiApiKeys && settings.geminiApiKeys[0]) || settings.geminiApiKey || ''
-      const deepgramKey = (settings.deepgramApiKeys && settings.deepgramApiKeys[0]) || settings.deepgramApiKey?.trim() || ''
+      const pauseThreshold = Math.max(800, settings.pauseThreshold || 1500)
+      const sttLang = settings.sttLanguage || 'auto'
+      const groqKey = settings.groqApiKeys[0] || ''
+      const openaiKey = settings.openaiApiKeys[0] || ''
+      const geminiKey = settings.geminiApiKeys[0] || ''
+      const deepgramKey = settings.deepgramApiKeys[0] || ''
 
-      if (requestedStt === 'deepgram' && deepgramKey) {
-        console.log('===> Using Deepgram Nova-2 live WebSocket streaming')
-        sendAppLog('info', 'STT', 'Initializing Deepgram Nova-2 live WebSocket...')
+      if (settings.sttProvider === 'deepgram' && deepgramKey) {
+        sendAppLog('info', 'STT', 'Initializing Deepgram Nova-2 WebSocket...')
         deepgramService = new DeepgramService({
           apiKey: deepgramKey,
+          language: sttLang === 'auto' ? 'multi' : sttLang,
           endpointing: pauseThreshold,
           utteranceEndMs: pauseThreshold
         })
         activeSttService = deepgramService
-      } else if (requestedStt === 'gemini' && geminiKey) {
-        console.log('===> Using Gemini Audio STT')
-        sendAppLog('info', 'STT', 'Initializing Gemini Audio STT...')
-        whisperService = new WhisperService({ apiKey: geminiKey, language: 'hi' })
+      } else if (settings.sttProvider === 'gemini' && geminiKey) {
+        sendAppLog('info', 'STT', `Initializing Gemini Audio STT (lang: ${sttLang})...`)
+        whisperService = new WhisperService({ apiKey: geminiKey, language: sttLang })
         activeSttService = whisperService
-      } else if (requestedStt === 'openai' && openaiKey) {
-        console.log('===> Using OpenAI Whisper STT')
-        sendAppLog('info', 'STT', 'Initializing OpenAI Whisper (whisper-1)...')
-        whisperService = new WhisperService({ apiKey: openaiKey, model: 'whisper-1', language: 'hi' })
+      } else if (settings.sttProvider === 'openai' && openaiKey) {
+        sendAppLog('info', 'STT', `Initializing OpenAI Whisper STT (lang: ${sttLang})...`)
+        whisperService = new WhisperService({ apiKey: openaiKey, model: 'whisper-1', language: sttLang })
         activeSttService = whisperService
       } else if (groqKey) {
-        // Default / preferred: Groq Whisper
-        console.log('===> Using Groq Whisper audio transcription (whisper-large-v3, Hindi/Hinglish)')
-        sendAppLog('info', 'STT', 'Initializing Groq Whisper (whisper-large-v3, Hindi/Hinglish)...')
-        whisperService = new WhisperService({
-          apiKey: groqKey,
-          model: 'whisper-large-v3',
-          language: 'hi'
-        })
+        sendAppLog('info', 'STT', `Initializing Groq Whisper (whisper-large-v3, lang: ${sttLang})...`)
+        whisperService = new WhisperService({ apiKey: groqKey, model: 'whisper-large-v3', language: sttLang })
         activeSttService = whisperService
       } else if (deepgramKey) {
-        console.log('===> Using Deepgram Nova-2 (fallback)')
-        sendAppLog('info', 'STT', 'Initializing Deepgram Nova-2 (fallback)...')
         deepgramService = new DeepgramService({
           apiKey: deepgramKey,
+          language: sttLang === 'auto' ? 'multi' : sttLang,
           endpointing: pauseThreshold,
           utteranceEndMs: pauseThreshold
         })
         activeSttService = deepgramService
       } else if (geminiKey) {
-        console.log('===> Using Gemini STT (fallback)')
-        sendAppLog('info', 'STT', 'Initializing Gemini Audio STT (fallback)...')
-        whisperService = new WhisperService({ apiKey: geminiKey, language: 'hi' })
+        whisperService = new WhisperService({ apiKey: geminiKey, language: sttLang })
         activeSttService = whisperService
       } else if (openaiKey) {
-        console.log('===> Using OpenAI Whisper (fallback)')
-        sendAppLog('info', 'STT', 'Initializing OpenAI Whisper (fallback)...')
-        whisperService = new WhisperService({ apiKey: openaiKey, model: 'whisper-1', language: 'hi' })
+        whisperService = new WhisperService({ apiKey: openaiKey, model: 'whisper-1', language: sttLang })
         activeSttService = whisperService
       } else {
-        throw new Error('No STT API key configured. Add a Groq, Deepgram, Gemini, or OpenAI key in Settings.')
+        throw new Error('No STT API key configured (Groq, Deepgram, Gemini, or OpenAI).')
       }
 
-      // Initialize OpenAI/Groq/Gemini service for answer generation with multi-key failover
-      openaiService = new OpenAIService({
-        groqApiKeys: settings.groqApiKeys,
-        geminiApiKeys: settings.geminiApiKeys,
-        openaiApiKeys: settings.openaiApiKeys,
-        apiKey: settings.openaiApiKey,
-        groqApiKey: settings.groqApiKey,
-        geminiApiKey: settings.geminiApiKey,
-        model: settings.openaiModel,
-        openaiModel: settings.openaiModel,
-        groqModel: settings.groqModel || 'qwen/qwen3.8-27b',
-        geminiModel: settings.geminiModel || 'gemini-3.5-flash-lite',
-        resumeDescription: settings.resumeDescription,
-        llmProvider: settings.llmProvider || 'groq',
-        visionProvider: settings.visionProvider || 'gemini',
-        codingLanguage: settings.codingLanguage || 'cpp'
+      const llm = ensureOpenAIService(settings)
+      const activeProfile = settings.activeProfileId
+        ? knowledgeBase?.getProfile(settings.activeProfileId)
+        : undefined
+      sessionManager?.startSession({
+        profileId: activeProfile?.id,
+        profileName: activeProfile?.name,
+        mode: 'live'
       })
 
-      // Set up OpenAI event listeners ONCE
-      openaiService.on('questionConfirmed', (ctx: { question: string; category?: string; isContinuation?: boolean }) => {
-        console.log(`[Handlers] ⚡ LLM confirmed question intent [${ctx.category || 'Glance'}]: "${ctx.question.slice(0, 50)}..."`)
-        mainWindow?.webContents.send('question-detected', {
-          text: ctx.question,
-          category: ctx.category || 'conceptual',
-          confidence: 1.0,
-          questionType: 'direct',
-          isContinuation: ctx.isContinuation
-        })
-      })
-
-      openaiService.on('stream', (chunk) => {
-        mainWindow?.webContents.send('answer-stream', chunk)
-      })
-
-      openaiService.on('warn', (warnMsg: string) => {
-        sendAppLog('warn', 'Failover', warnMsg)
-      })
-
-      openaiService.on('complete', (answer) => {
-        sendAppLog('success', 'AI', `Generated answer (${answer.length} chars)`)
-        mainWindow?.webContents.send('answer-complete', answer)
-      })
-
-      // Set up STT event listeners
-      activeSttService.on('transcript', async (event) => {
+      activeSttService.on('transcript', (event) => {
+        const entry: TranscriptEntry = {
+          id: randomUUID(),
+          text: event.text,
+          timestamp: Date.now(),
+          isFinal: Boolean(event.isFinal),
+          speaker: 'interviewer'
+        }
         sendAppLog('info', 'STT', `[${event.isFinal ? 'FINAL' : 'LIVE'}] ${event.text}`)
         questionDetector?.addTranscript(event.text, event.isFinal)
-        mainWindow?.webContents.send('transcript', event)
-
-        // Reset the silence debounce timer on EVERY transcript (live or final).
-        // As long as words are flowing, the interviewer is actively speaking!
-        if (utteranceDebounceTimer) {
-          clearTimeout(utteranceDebounceTimer)
+        if (event.isFinal) {
+          sessionManager?.addTranscript(entry)
         }
-        utteranceDebounceTimer = setTimeout(() => {
-          console.log(`[Handlers] ⏱️ True speech pause detected (${pauseThreshold}ms silence) ──> Turn complete`)
-          sendAppLog('info', 'Audio', 'Utterance pause detected')
-          questionDetector?.onUtteranceEnd()
-        }, pauseThreshold)
+        windowController?.broadcast('transcript', { ...event, timestamp: entry.timestamp, speaker: 'interviewer' })
+
+        // Do NOT add a redundant 1.5s debounce if Whisper already segmented on silence
+        if (!event.alreadySegmented) {
+          if (utteranceDebounceTimer) clearTimeout(utteranceDebounceTimer)
+          utteranceDebounceTimer = setTimeout(() => {
+            sendAppLog('info', 'Audio', 'Utterance pause detected')
+            questionDetector?.onUtteranceEnd()
+          }, pauseThreshold)
+        }
       })
 
-      activeSttService.on('utteranceEnd', () => {
-        console.log('Processing utterance...')
+      activeSttService.on('utteranceEnd', (meta?: { alreadySegmented?: boolean }) => {
         const timeSinceSpeech = questionDetector
           ? Date.now() - questionDetector.getLastTranscriptTime()
           : 2000
+        const minSilenceRequired = Math.max(800, pauseThreshold - 200)
 
-        // Only trigger if there has actually been enough silence.
-        // If words were spoken recently, let the debounce timer complete the silence window
-        // so intermediate clause breathing does not chop the question in half.
-        const minSilenceRequired = Math.max(1000, pauseThreshold - 200)
-        if (timeSinceSpeech >= minSilenceRequired) {
-          sendAppLog('info', 'Audio', 'Utterance pause detected')
+        if (meta?.alreadySegmented || timeSinceSpeech >= minSilenceRequired) {
           if (utteranceDebounceTimer) {
             clearTimeout(utteranceDebounceTimer)
             utteranceDebounceTimer = null
           }
           questionDetector?.onUtteranceEnd()
         }
-        mainWindow?.webContents.send('utterance-end')
+        windowController?.broadcast('utterance-end')
       })
 
       activeSttService.on('speechStarted', () => {
@@ -420,76 +562,58 @@ export function initializeIpcHandlers(window: BrowserWindow): void {
           clearTimeout(utteranceDebounceTimer)
           utteranceDebounceTimer = null
         }
-        sendAppLog('info', 'Audio', 'Speech started')
-        mainWindow?.webContents.send('speech-started')
+        windowController?.broadcast('speech-started')
       })
 
       activeSttService.on('started', () => {
-        sendAppLog('success', 'STT', 'STT stream connection opened and ready')
+        sendAppLog('success', 'STT', 'STT engine connected and listening')
       })
 
-      activeSttService.on('error', (error) => {
-        const errorMessage = error instanceof Error ? error.message : String(error)
-        console.error('STT error:', errorMessage)
-        sendAppLog('error', 'STT', `STT error: ${errorMessage}`)
-        mainWindow?.webContents.send('capture-error', errorMessage)
+      activeSttService.on('error', (error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error)
+        sendAppLog('error', 'STT', msg)
+        windowController?.broadcast('capture-error', msg)
       })
 
-      // Set up question detector listener ONCE
       questionDetector?.on('questionDetected', async (detection) => {
-        console.log('Complete turn captured:', detection.text)
-        sendAppLog(
-          'info',
-          'Turn',
-          `Turn captured: "${detection.text}"`
-        )
-
-        if (openaiService) {
-          try {
-            sendAppLog(
-              'info',
-              'AI',
-              `Analyzing intent & generating answer for: "${detection.text.slice(0, 50)}..."`
-            )
-            await openaiService.generateAnswer(detection.text, detection.category, {
-              previousTurn: detection.previousTurn
-            })
-          } catch (error) {
-            const errMsg = (error as Error).message
-            if (!errMsg.includes('aborted') && !errMsg.includes('AbortError')) {
-              sendAppLog('error', 'AI', `Answer error: ${errMsg}`)
-              mainWindow?.webContents.send('answer-error', errMsg)
-            }
+        sendAppLog('info', 'Turn', `Turn captured: "${detection.text}"`)
+        lastQuestionStartTime = Date.now()
+        try {
+          sendAppLog('info', 'AI', `Generating answer for: "${detection.text.slice(0, 60)}..."`)
+          await llm.generateAnswer(detection.text, detection.category, {
+            previousTurn: detection.previousTurn
+          })
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error)
+          if (!errMsg.toLowerCase().includes('abort')) {
+            sendAppLog('error', 'AI', `Answer error: ${errMsg}`)
+            windowController?.broadcast('answer-error', errMsg)
           }
         }
       })
 
-      // Start STT service
       await activeSttService.start()
       isCapturing = true
-      console.log('Audio capture started successfully')
-      sendAppLog('success', 'System', 'Audio capture active & listening')
-
+      windowController?.updateTrayMenu(true)
+      windowController?.broadcast('capture-status-changed', true)
+      sendAppLog('success', 'System', 'Audio capture active')
       return { success: true }
     } catch (error: any) {
-      console.error('start-capture error:', error)
-      const errorMessage =
-        error?.message ||
-        error?.error?.message ||
-        (error instanceof Error ? error.message : 'Failed to start capture')
-      sendAppLog('error', 'System', `Failed to start capture: ${errorMessage}`)
-      throw new Error(errorMessage)
+      isCapturing = false
+      windowController?.updateTrayMenu(false)
+      const msg = error?.message || error?.error?.message || 'Failed to start capture'
+      sendAppLog('error', 'System', `Failed to start capture: ${msg}`)
+      throw new Error(msg)
     }
   })
 
   ipcMain.handle('stop-capture', async () => {
     isCapturing = false
-
+    windowController?.updateTrayMenu(false)
     if (utteranceDebounceTimer) {
       clearTimeout(utteranceDebounceTimer)
       utteranceDebounceTimer = null
     }
-
     if (activeSttService) {
       activeSttService.stop()
       activeSttService.removeAllListeners()
@@ -497,62 +621,45 @@ export function initializeIpcHandlers(window: BrowserWindow): void {
       whisperService = null
       deepgramService = null
     }
-
-    if (openaiService) {
-      openaiService.abortActiveGeneration()
-      openaiService.removeAllListeners()
-      openaiService = null
-    }
-
-    // Remove question detector listeners to prevent duplicates on next start
+    openaiService?.abortActiveGeneration()
     questionDetector?.removeAllListeners()
     questionDetector?.clearBuffer()
-    console.log('Audio capture stopped')
-
+    sessionManager?.endSession()
+    windowController?.broadcast('capture-status-changed', false)
+    windowController?.broadcast('sessions-updated')
+    sendAppLog('info', 'System', 'Audio capture stopped')
     return { success: true }
   })
 
-  ipcMain.handle('get-capture-status', () => {
-    return isCapturing
-  })
+  ipcMain.handle('get-capture-status', () => isCapturing)
 
-  // Audio data from renderer (Interviewer channel)
   ipcMain.on('audio-data', (_event, audioData: ArrayBuffer) => {
     if (activeSttService && isCapturing) {
       activeSttService.addAudioData(audioData)
     }
   })
 
-  // Candidate speaking state from renderer (Candidate channel VAD)
   ipcMain.on('candidate-speaking-state', (_event, isSpeaking: boolean, wasAnswer?: boolean) => {
     questionDetector?.setCandidateSpeaking(isSpeaking)
-    mainWindow?.webContents.send('candidate-speaking', isSpeaking)
+    windowController?.broadcast('candidate-speaking', isSpeaking)
     if (isSpeaking) {
-      sendAppLog('info', 'Candidate', 'Candidate speaking')
-    } else {
-      if (wasAnswer !== false) {
-        questionDetector?.turnBoundaryReset()
-        sendAppLog('info', 'Turn', 'Candidate finished speaking ──> Turn boundary reset (T=0)')
-      } else {
-        sendAppLog('info', 'Candidate', 'Candidate brief audio finished — turn preserved')
-      }
+      sendAppLog('info', 'Candidate', 'Candidate speaking (VAD active)')
+    } else if (wasAnswer !== false) {
+      questionDetector?.turnBoundaryReset()
+      sendAppLog('info', 'Turn', 'Candidate finished speaking — turn boundary reset')
     }
   })
 
-  // Explicit turn boundary reset
   ipcMain.handle('reset-turn-boundary', () => {
     questionDetector?.turnBoundaryReset()
-    sendAppLog('info', 'Turn', 'Turn boundary reset manually (T=0)')
     return { success: true }
   })
 
-  // Get audio sources for system audio capture
   ipcMain.handle('get-audio-sources', async () => {
     const sources = await desktopCapturer.getSources({
       types: ['screen', 'window'],
       fetchWindowIcons: true
     })
-
     return sources.map((source) => ({
       id: source.id,
       name: source.name,
@@ -560,413 +667,326 @@ export function initializeIpcHandlers(window: BrowserWindow): void {
     }))
   })
 
-  // Window control handlers
-  ipcMain.handle('set-always-on-top', (_event, value: boolean) => {
-    if (mainWindow) {
-      if (value) {
-        mainWindow.setAlwaysOnTop(true, 'screen-saver')
-        if (process.platform === 'darwin') {
-          mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-        }
-      } else {
-        mainWindow.setAlwaysOnTop(false)
-        if (process.platform === 'darwin') {
-          mainWindow.setVisibleOnAllWorkspaces(false)
-        }
-      }
+  // ─── Permissions ───
+  ipcMain.handle('permissions-get', () => permissionService.getStatus())
+  ipcMain.handle('permissions-request-mic', () => permissionService.requestMicrophone())
+  ipcMain.handle('permissions-open-settings', (_event, kind: 'microphone' | 'screen' | 'audio') =>
+    permissionService.openSystemSettings(kind)
+  )
+
+  // ─── Shortcuts ───
+  ipcMain.handle('shortcuts-get', () => shortcutManager.getShortcuts())
+  ipcMain.handle('shortcuts-update', (_event, next: ShortcutConfig) => {
+    const res = shortcutManager.registerAll(next)
+    if (res.success) {
+      settingsManager?.updateSettings({ shortcuts: res.shortcuts })
+      windowController?.broadcast('settings-updated', settingsManager?.getSettings())
     }
-    settingsManager?.setSetting('alwaysOnTop', value)
-    return value
+    return res
+  })
+  ipcMain.handle('shortcuts-reset', () => {
+    const res = shortcutManager.resetDefaults()
+    settingsManager?.updateSettings({ shortcuts: res.shortcuts })
+    windowController?.broadcast('settings-updated', settingsManager?.getSettings())
+    return res
+  })
+
+  // ─── Window Controls & Multi-Window ───
+  ipcMain.handle('set-always-on-top', (_event, value: boolean) => {
+    const applied = windowController?.setAlwaysOnTop(Boolean(value)) ?? Boolean(value)
+    settingsManager?.setSetting('alwaysOnTop', applied)
+    windowController?.broadcast('settings-updated', settingsManager?.getSettings())
+    return applied
   })
 
   ipcMain.handle('set-window-opacity', (_event, value: number) => {
-    mainWindow?.setOpacity(value)
-    settingsManager?.setSetting('windowOpacity', value)
-    return value
+    const applied = windowController?.setOpacity(value) ?? Math.max(0.15, Math.min(1, value))
+    return applied
   })
 
-  ipcMain.handle('minimize-window', () => {
-    mainWindow?.minimize()
-  })
-
-  ipcMain.handle('close-window', () => {
-    mainWindow?.close()
-  })
-
-  // Window mouse pass-through handler for click-through mode
+  ipcMain.handle('minimize-window', () => windowController?.getOverlayWindow()?.minimize())
+  ipcMain.handle('close-window', () => windowController?.getOverlayWindow()?.close())
   ipcMain.handle('set-ignore-mouse-events', (_event, ignore: boolean, forward?: boolean) => {
-    mainWindow?.setIgnoreMouseEvents(ignore, { forward: forward ?? true })
+    windowController?.setClickThrough(Boolean(ignore), forward ?? true)
+    return true
+  })
+  ipcMain.handle('open-dashboard', (_event, tab?: string) => {
+    windowController?.openDashboard(tab)
     return true
   })
 
-  // Renderer logging relay handler
+  // ─── Logs & Diagnostics ───
   ipcMain.handle(
     'send-renderer-log',
-    (
-      _event,
-      log: {
-        level: 'info' | 'warn' | 'error' | 'success'
-        source: string
-        message: string
-      }
-    ) => {
+    (_event, log: { level: 'info' | 'warn' | 'error' | 'success'; source: string; message: string }) => {
       sendAppLog(log.level, log.source, log.message)
       return true
     }
   )
+  ipcMain.handle('logs-get-recent', () => logService.getRecentLogs())
+  ipcMain.handle('logs-clear', () => {
+    logService.clearMemoryLogs()
+    return true
+  })
+  ipcMain.handle('logs-open-dir', () => {
+    logService.openLogDirectory()
+    return true
+  })
+  ipcMain.handle('logs-export-zip', () =>
+    logService.exportDiagnosticsZip(permissionService.getStatus(), {
+      storageBackend: settingsManager?.getStorageBackend(),
+      sttProvider: settingsManager?.getSettings().sttProvider,
+      llmProvider: settingsManager?.getSettings().llmProvider,
+      visionProvider: settingsManager?.getSettings().visionProvider,
+      audioMode: settingsManager?.getSettings().audioConfig.mode
+    })
+  )
 
-  // Clear conversation history
+  // ─── Conversation, History & Sessions ───
   ipcMain.handle('clear-history', () => {
+    openaiService?.abortActiveGeneration()
+    activeVisionAbort?.abort()
     openaiService?.clearHistory()
     return { success: true }
   })
-
-  // History handlers
-  ipcMain.handle('get-history', () => {
-    return historyManager?.getHistory() || []
-  })
-
+  ipcMain.handle('get-history', () => historyManager?.getHistory() || [])
   ipcMain.handle('save-history-entry', (_event, entry: AnswerEntry) => {
     historyManager?.addEntry(entry)
+    sessionManager?.addAnswer(entry)
+    windowController?.broadcast('sessions-updated')
     return { success: true }
   })
-
   ipcMain.handle('save-history-entries', (_event, entries: AnswerEntry[]) => {
     historyManager?.addEntries(entries)
     return { success: true }
   })
-
   ipcMain.handle('clear-saved-history', () => {
     historyManager?.clearHistory()
     return { success: true }
   })
-
   ipcMain.handle('delete-history-entry', (_event, id: string) => {
     historyManager?.deleteEntry(id)
     return { success: true }
   })
 
-  // Clipboard handlers
+  ipcMain.handle('sessions-list', () => sessionManager?.listSessions() || [])
+  ipcMain.handle('sessions-get', (_event, id: string) => sessionManager?.getSession(id) || null)
+  ipcMain.handle('sessions-delete', (_event, id: string) => {
+    const ok = sessionManager?.deleteSession(id) ?? false
+    windowController?.broadcast('sessions-updated')
+    return ok
+  })
+  ipcMain.handle('sessions-export', (_event, id: string, format: 'markdown' | 'json') =>
+    sessionManager?.exportSession(id, format) ?? { success: false, error: 'Unavailable' }
+  )
+
+  // ─── Clipboard ───
   ipcMain.handle('write-to-clipboard', (_event, text: string) => {
     try {
       clipboard.writeText(text)
       return { success: true }
     } catch (error) {
-      console.error('Failed to write to clipboard:', error)
-      return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
+      return { success: false, error: error instanceof Error ? error.message : 'Clipboard failed' }
     }
   })
 
-  // Screenshot handlers
+  // ─── Screenshots, Region Selection & Preview ───
   ipcMain.handle('capture-screenshot', async () => {
-    try {
-      if (!screenshotService) {
-        screenshotService = new ScreenshotService(mainWindow || undefined)
-      } else if (mainWindow) {
-        screenshotService.setWindow(mainWindow)
-      }
-
-      const result = await screenshotService.captureActiveWindow()
-
-      if (result.success && result.imageData) {
-        mainWindow?.webContents.send('screenshot-captured', { imageData: result.imageData })
-      }
-
-      return result
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to capture screenshot'
-      console.error('Screenshot capture error:', errorMessage)
-      return {
-        success: false,
-        error: errorMessage
-      }
+    const win = windowController?.getOverlayWindow() || undefined
+    if (win) screenshotService?.setWindow(win)
+    const result = (await screenshotService?.captureActiveWindow()) ?? {
+      success: false,
+      error: 'Screenshot service unavailable'
     }
+    if (result.success && result.imageData) {
+      windowController?.broadcast('screenshot-captured', { imageData: result.imageData })
+    }
+    return result
   })
 
-  // Session API handler
-  ipcMain.handle(
-    'call-session-api',
-    async (
-      _event,
-      payload: { sessionDuration: number; timestamp: number; [key: string]: unknown }
-    ) => {
-      try {
-        // Placeholder API endpoint - can be configured via settings or environment variable
-        const API_ENDPOINT = process.env.SESSION_API_URL || 'https://api.example.com/session'
+  ipcMain.handle('start-region-screenshot', async () => {
+    const win = windowController?.getOverlayWindow() || undefined
+    if (win) screenshotService?.setWindow(win)
+    const result = (await screenshotService?.captureActiveWindow()) ?? {
+      success: false,
+      error: 'Screenshot service unavailable'
+    }
+    if (!result.success || !result.imageData) return result
+    windowController?.openRegionSelector(result.imageData)
+    return { success: true }
+  })
 
-        const response = await fetch(API_ENDPOINT, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(payload)
-        })
-
-        if (!response.ok) {
-          throw new Error(`API call failed with status: ${response.status}`)
-        }
-
-        const result = await response.json()
-        console.log('Session API called successfully:', result)
-        return { success: true, data: result }
-      } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : 'Failed to call session API'
-        console.error('Session API error:', errorMessage)
-        return {
-          success: false,
-          error: errorMessage
-        }
-      }
+  ipcMain.handle('region-get-payload', () => windowController?.getPendingRegionPayload() || null)
+  ipcMain.handle('region-complete', (_event, bounds: CropBounds) => {
+    windowController?.completeRegionSelection(bounds)
+    return true
+  })
+  ipcMain.handle('region-cancel', () => {
+    windowController?.cancelRegionSelection()
+    return true
+  })
+  ipcMain.handle('crop-screenshot', (_event, rawImage: string, bounds: CropBounds) =>
+    screenshotService?.cropImageData(rawImage, bounds) ?? {
+      success: false,
+      error: 'Screenshot service unavailable'
     }
   )
 
-  ipcMain.handle('analyze-screenshot', async (_event, imageData: string) => {
-    const settings = settingsManager?.getSettings()
+  ipcMain.handle('preview-open', (_event, data: ScreenPreviewData) => {
+    windowController?.openScreenPreview(data)
+    return true
+  })
+  ipcMain.handle('preview-get-payload', () => windowController?.getPendingPreviewPayload() || null)
+  ipcMain.handle('preview-confirm', (_event, data: ScreenPreviewData) => {
+    windowController?.closeScreenPreview()
+    windowController?.getOverlayWindow()?.webContents.send('preview-analyze-confirmed', data)
+    return true
+  })
+  ipcMain.handle('preview-dismiss', () => {
+    windowController?.closeScreenPreview()
+    return true
+  })
 
-    if (!settingsManager?.hasApiKeys()) {
-      return {
-        success: false,
-        error: 'API key not configured. Please add an API key in Settings.'
-      }
+  ipcMain.handle('analyze-screenshot', (_event, imageData: string) =>
+    performScreenshotAnalysis(imageData)
+  )
+  ipcMain.handle('cancel-vision', () => {
+    activeVisionAbort?.abort()
+    openaiService?.abortActiveGeneration()
+    return true
+  })
+
+  // ─── Knowledge Base ───
+  ipcMain.handle('kb-list-profiles', () => knowledgeBase?.listProfiles() || [])
+  ipcMain.handle(
+    'kb-create-profile',
+    (
+      _event,
+      input: { name: string; company?: string; role?: string; jobDescription?: string; resumeText?: string }
+    ) => {
+      const created = knowledgeBase!.createProfile(input)
+      windowController?.broadcast('kb-updated')
+      return created
     }
-
-    try {
-      // Find vision-capable keys (Groq, Gemini, or OpenAI)
-      const groqKey =
-        (settings?.groqApiKeys && settings.groqApiKeys.find((k) => k && k.startsWith('gsk_'))) ||
-        (settings?.groqApiKey && settings.groqApiKey.startsWith('gsk_') ? settings.groqApiKey : '')
-      const geminiKey =
-        (settings?.geminiApiKeys && settings.geminiApiKeys.find((k) => k && !k.startsWith('gsk_') && !k.startsWith('sk-') && !k.startsWith('ghp_') && !k.startsWith('github_pat_'))) ||
-        (settings?.geminiApiKey && !settings.geminiApiKey.startsWith('gsk_') && !settings.geminiApiKey.startsWith('sk-') && !settings.geminiApiKey.startsWith('ghp_') && !settings.geminiApiKey.startsWith('github_pat_') ? settings.geminiApiKey : '')
-      const openaiKey =
-        (settings?.openaiApiKeys && settings.openaiApiKeys.find((k) => k && (k.startsWith('sk-') || k.startsWith('ghp_') || k.startsWith('github_pat_')))) ||
-        (settings?.openaiApiKey && (settings.openaiApiKey.startsWith('sk-') || settings.openaiApiKey.startsWith('ghp_') || settings.openaiApiKey.startsWith('github_pat_')) ? settings.openaiApiKey : '')
-
-      const preferredVision = settings?.visionProvider || 'gemini'
-      interface VisionAttempt {
-        provider: 'groq' | 'gemini' | 'openai'
-        key: string
-        model: string
-      }
-      const attempts: VisionAttempt[] = []
-      const validGroqKey = groqKey || ''
-      const validGeminiKey = geminiKey || ''
-      const validOpenaiKey = openaiKey || ''
-
-      const groqAttempt: VisionAttempt | null = validGroqKey
-        ? { provider: 'groq', key: validGroqKey, model: settings?.groqModel || 'qwen/qwen3.8-27b' }
-        : null
-      const geminiAttempt: VisionAttempt | null = validGeminiKey
-        ? { provider: 'gemini', key: validGeminiKey, model: settings?.geminiModel || 'gemini-3.8-flash' }
-        : null
-      const openaiAttempt: VisionAttempt | null = validOpenaiKey
-        ? { provider: 'openai', key: validOpenaiKey, model: settings?.openaiModel || 'gpt-4o-mini' }
-        : null
-
-      if (preferredVision === 'groq') {
-        if (groqAttempt) attempts.push(groqAttempt)
-        if (geminiAttempt) attempts.push(geminiAttempt)
-        if (openaiAttempt) attempts.push(openaiAttempt)
-      } else if (preferredVision === 'openai') {
-        if (openaiAttempt) attempts.push(openaiAttempt)
-        if (groqAttempt) attempts.push(groqAttempt)
-        if (geminiAttempt) attempts.push(geminiAttempt)
-      } else {
-        if (geminiAttempt) attempts.push(geminiAttempt)
-        if (groqAttempt) attempts.push(groqAttempt)
-        if (openaiAttempt) attempts.push(openaiAttempt)
-      }
-
-      if (attempts.length === 0) {
-        const errorMsg = 'Screenshot solving requires a vision-capable AI model. Please add a Groq key (Qwen 3.8 27B LPU), Google Gemini key, or OpenAI key in Settings.'
-        mainWindow?.webContents.send('answer-error', errorMsg)
-        return {
-          success: false,
-          error: errorMsg
-        }
-      }
-
-      if (!openaiService) {
-        openaiService = new OpenAIService({
-          groqApiKeys: settings?.groqApiKeys,
-          geminiApiKeys: settings?.geminiApiKeys,
-          openaiApiKeys: settings?.openaiApiKeys,
-          apiKey: settings?.openaiApiKey,
-          model: settings?.openaiModel,
-          openaiModel: settings?.openaiModel,
-          groqModel: settings?.groqModel,
-          geminiModel: settings?.geminiModel,
-          resumeDescription: settings?.resumeDescription,
-          llmProvider: settings?.llmProvider,
-          visionProvider: settings?.visionProvider,
-          codingLanguage: settings?.codingLanguage || 'cpp'
-        })
-
-        // Set up OpenAI event listeners
-        openaiService.on('stream', (chunk) => {
-          mainWindow?.webContents.send('answer-stream', chunk)
-        })
-
-        openaiService.on('complete', (answer) => {
-          mainWindow?.webContents.send('answer-complete', answer)
-        })
-      } else {
-        openaiService.updateConfig({
-          codingLanguage: settings?.codingLanguage || 'cpp',
-          resumeDescription: settings?.resumeDescription,
-          llmProvider: settings?.llmProvider,
-          visionProvider: settings?.visionProvider
-        })
-      }
-
-      // Analyze screenshot for interview question with automatic fallback
-      console.log('Analyzing screenshot for interview question...')
-      let analysis: any = null
-      let lastVisionErr: Error | null = null
-
-      for (const attempt of attempts) {
-        try {
-          visionService = new VisionService({
-            apiKey: attempt.key,
-            model: attempt.model
-          })
-          analysis = await visionService.analyzeScreenshot(imageData)
-          break
-        } catch (err: any) {
-          lastVisionErr = err
-          console.warn(`Vision attempt with ${attempt.provider} failed (${err?.message || 'unknown'}). Trying fallback...`)
-        }
-      }
-
-      if (!analysis) {
-        throw lastVisionErr || new Error('Screenshot analysis failed on all configured vision providers')
-      }
-
-      console.log('Analysis result:', {
-        isQuestion: analysis.isQuestion,
-        hasQuestionText: !!analysis.questionText,
-        questionTextLength: analysis.questionText?.length || 0,
-        questionType: analysis.questionType,
-        confidence: analysis.confidence
-      })
-
-      // Check if question is detected - be more lenient
-      if (analysis.isQuestion) {
-        // If we have question text, use it. Otherwise, we'll extract from image directly
-        const questionText = analysis.questionText?.trim() || 'Interview question from screenshot'
-
-        console.log('Question detected:', questionText.substring(0, 100))
-        console.log('Question type:', analysis.questionType)
-
-        // Send question detected event
-        mainWindow?.webContents.send('question-detected-from-image', {
-          text: questionText,
-          questionType: analysis.questionType,
-          confidence: analysis.confidence
-        })
-
-        // Generate solution - pass questionText only if we have it, otherwise let the model extract from image
-        try {
-          await openaiService.generateSolutionFromImage(
-            imageData,
-            analysis.questionText && analysis.questionText.trim().length > 10
-              ? questionText
-              : undefined,
-            analysis.questionType
-          )
-        } catch (error) {
-          console.error('Solution generation error:', error)
-          mainWindow?.webContents.send('answer-error', (error as Error).message)
-          return {
-            success: false,
-            error: (error as Error).message
-          }
-        }
-
-        return {
-          success: true,
-          isQuestion: true,
-          questionText: questionText,
-          questionType: analysis.questionType
-        }
-      } else {
-        // No question detected - but if confidence is moderate, still try to generate solution
-        if (analysis.confidence && analysis.confidence >= 0.3) {
-          console.log('Low confidence but attempting solution generation anyway...')
-          const questionText = analysis.questionText?.trim() || 'Technical problem from screenshot'
-
-          mainWindow?.webContents.send('question-detected-from-image', {
-            text: questionText,
-            questionType: analysis.questionType || 'other',
-            confidence: analysis.confidence
-          })
-
-          try {
-            await openaiService.generateSolutionFromImage(
-              imageData,
-              analysis.questionText && analysis.questionText.trim().length > 10
-                ? questionText
-                : undefined,
-              analysis.questionType || 'other'
-            )
-
-            return {
-              success: true,
-              isQuestion: true,
-              questionText: questionText,
-              questionType: analysis.questionType || 'other'
-            }
-          } catch (error) {
-            console.error('Solution generation error:', error)
-            // Fall through to no question message
-          }
-        }
-
-        // No question detected - log why
-        console.log('No question detected. Analysis:', {
-          isQuestion: analysis.isQuestion,
-          confidence: analysis.confidence,
-          hasQuestionText: !!analysis.questionText
-        })
-
-        mainWindow?.webContents.send('screenshot-no-question', {
-          message:
-            'No interview question detected in the screenshot. Please make sure the question is clearly visible and try again.'
-        })
-        return {
-          success: true,
-          isQuestion: false,
-          message: 'No interview question detected in the screenshot'
-        }
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to analyze screenshot'
-      console.error('Screenshot analysis error:', errorMessage)
-      mainWindow?.webContents.send('answer-error', errorMessage)
-      return {
-        success: false,
-        error: errorMessage
-      }
+  )
+  ipcMain.handle(
+    'kb-update-profile',
+    (
+      _event,
+      id: string,
+      updates: { name?: string; company?: string; role?: string; jobDescription?: string; resumeText?: string }
+    ) => {
+      const updated = knowledgeBase?.updateProfile(id, updates) || null
+      windowController?.broadcast('kb-updated')
+      return updated
     }
+  )
+  ipcMain.handle('kb-delete-profile', (_event, id: string) => {
+    const ok = knowledgeBase?.deleteProfile(id) ?? false
+    if (settingsManager?.getSettings().activeProfileId === id) {
+      settingsManager.updateSettings({ activeProfileId: '' })
+      windowController?.broadcast('settings-updated', settingsManager.getSettings())
+    }
+    windowController?.broadcast('kb-updated')
+    return ok
+  })
+  ipcMain.handle('kb-list-documents', (_event, profileId?: string) =>
+    knowledgeBase?.listDocuments(profileId) || []
+  )
+  ipcMain.handle('kb-import-documents', async (_event, profileId: string, kind: DocumentKind) => {
+    const res = await knowledgeBase!.pickAndImportDocuments(profileId, kind)
+    windowController?.broadcast('kb-updated')
+    return res
+  })
+  ipcMain.handle(
+    'kb-add-note',
+    (_event, input: { profileId: string; title: string; kind: DocumentKind; rawText: string }) => {
+      const doc = knowledgeBase!.addDocument(input)
+      windowController?.broadcast('kb-updated')
+      return doc
+    }
+  )
+  ipcMain.handle('kb-delete-document', (_event, id: string) => {
+    const ok = knowledgeBase?.deleteDocument(id) ?? false
+    windowController?.broadcast('kb-updated')
+    return ok
+  })
+  ipcMain.handle('kb-search', (_event, profileId: string, query: string, limit?: number) =>
+    knowledgeBase?.search(profileId, query, limit) || []
+  )
+
+  // ─── Mock / Practice Interviews ───
+  const getLlmRunner = () => {
+    const settings = settingsManager!.getSettings()
+    const svc = ensureOpenAIService(settings)
+    return {
+      complete: (systemPrompt: string, userPrompt: string) =>
+        svc.completeOnce(systemPrompt, userPrompt)
+    }
+  }
+
+  ipcMain.handle('practice-get-recovery', () => practiceService?.getRecovery() || null)
+  ipcMain.handle('practice-abandon', () => {
+    practiceService?.abandonRecovery()
+    return true
+  })
+  ipcMain.handle('practice-list-completed', () => practiceService?.listCompleted() || [])
+  ipcMain.handle('practice-start', async (_event, config: PracticeConfig) => {
+    const ctx = config.profileId
+      ? knowledgeBase?.buildContextSnippet(config.profileId, `${config.interviewType} interview`) || ''
+      : settingsManager?.getSettings().resumeDescription || ''
+    return practiceService!.start(config, ctx, getLlmRunner())
+  })
+  ipcMain.handle('practice-submit', async (_event, userAnswer: string, durationMs: number) => {
+    const recovery = practiceService?.getRecovery()
+    const ctx = recovery?.config.profileId
+      ? knowledgeBase?.buildContextSnippet(recovery.config.profileId, userAnswer) || ''
+      : settingsManager?.getSettings().resumeDescription || ''
+    return practiceService!.submitAnswer(userAnswer, durationMs, ctx, getLlmRunner())
+  })
+  ipcMain.handle('practice-advance', () => practiceService!.advance(getLlmRunner()))
+
+  // ─── Auto-Updates ───
+  ipcMain.handle('update-get-state', () => updateService.getState())
+  ipcMain.handle('update-check', () => updateService.checkForUpdates())
+  ipcMain.handle('update-download', () => updateService.downloadUpdate())
+  ipcMain.handle('update-install', () => {
+    updateService.installUpdate()
+    return true
   })
 }
 
 export function cleanupIpcHandlers(): void {
+  activeVisionAbort?.abort()
+  activeVisionAbort = null
+  if (utteranceDebounceTimer) {
+    clearTimeout(utteranceDebounceTimer)
+    utteranceDebounceTimer = null
+  }
   if (activeSttService) {
     activeSttService.stop()
+    activeSttService.removeAllListeners()
     activeSttService = null
     whisperService = null
     deepgramService = null
   }
   if (openaiService) {
+    openaiService.abortActiveGeneration()
     openaiService.removeAllListeners()
     openaiService = null
   }
+  sessionManager?.endSession()
+  unsubLogs?.()
+  unsubLogs = null
+  unsubUpdates?.()
+  unsubUpdates = null
   questionDetector = null
   settingsManager = null
   historyManager = null
+  sessionManager = null
+  knowledgeBase = null
+  practiceService = null
   screenshotService = null
-  visionService = null
-  mainWindow = null
+  windowController = null
   isCapturing = false
 }

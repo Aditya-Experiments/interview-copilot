@@ -1,11 +1,13 @@
 import { useEffect, useRef } from 'react'
+import i18n from '../i18n'
 import { useInterviewStore } from '../store/interviewStore'
 
-/**
- * This hook sets up IPC event listeners ONCE.
- * It should only be called from App.tsx to prevent duplicate listeners.
- */
-export function useInterviewEvents(): void {
+interface UseInterviewEventsOptions {
+  onToggleCapture?: () => void
+  onTriggerScreenshot?: () => void
+}
+
+export function useInterviewEvents(options?: UseInterviewEventsOptions): void {
   const {
     addTranscript,
     setCurrentTranscript,
@@ -17,150 +19,162 @@ export function useInterviewEvents(): void {
     setError,
     setCapturing,
     setProcessingScreenshot,
+    setClickThrough,
     clearAll,
     setSettings,
+    setSecurityMeta,
+    setLogs,
     addLog
   } = useInterviewStore()
 
-  // Use ref to ensure listeners are only set up once
-  const listenersSetUp = useRef(false)
-
-  // Load settings on mount
+  const optionsRef = useRef(options)
   useEffect(() => {
-    const loadSettings = async (): Promise<void> => {
-      try {
-        const savedSettings = await window.api.getSettings()
-        setSettings(savedSettings)
-      } catch (err) {
-        console.error('Failed to load settings:', err)
-      }
-    }
-    loadSettings()
-  }, [setSettings])
+    optionsRef.current = options
+  }, [options])
 
-  // Set up event listeners ONCE
+  // Load initial settings snapshot + recent redacted logs
   useEffect(() => {
-    // Prevent setting up listeners multiple times
-    if (listenersSetUp.current) {
-      return
-    }
-    listenersSetUp.current = true
-
-    console.log('Setting up IPC event listeners (once)')
-
-    const unsubTranscript = window.api.onTranscript((event) => {
-      if (event.isFinal) {
-        addTranscript({
-          id: Date.now().toString(),
-          text: event.text,
-          timestamp: Date.now(),
-          isFinal: true
-        })
-        setCurrentTranscript('')
-      } else {
-        setCurrentTranscript(event.text)
-      }
-    })
-
-    const unsubSpeechStarted = window.api.onSpeechStarted(() => {
-      setSpeaking(true)
-    })
-
-    const unsubUtteranceEnd = window.api.onUtteranceEnd(() => {
-      setSpeaking(false)
-    })
-
-    const unsubCandidateSpeaking = window.api.onCandidateSpeaking((isSpeaking) => {
-      setCandidateSpeaking(isSpeaking)
-    })
-
-    const unsubQuestionDetected = window.api.onQuestionDetected((question) => {
-      setCurrentQuestion(question.text, question.category, question.isContinuation)
-    })
-
-    const unsubAnswerStream = window.api.onAnswerStream((chunk) => {
-      updateCurrentAnswer(chunk)
-    })
-
-    const unsubAnswerComplete = window.api.onAnswerComplete(() => {
-      finalizeAnswer()
-    })
-
-    const unsubCaptureError = window.api.onCaptureError((errorMsg) => {
-      setError(errorMsg)
-      setCapturing(false)
-    })
-
-    const unsubAnswerError = window.api.onAnswerError((errorMsg) => {
-      setError(`Answer generation failed: ${errorMsg}`)
-      finalizeAnswer()
-    })
-
-    const unsubQuestionDetectedFromImage = window.api.onQuestionDetectedFromImage((question) => {
-      console.log('Question detected from screenshot:', question.text)
-      const mappedCategory =
-        question.questionType === 'leetcode'
-          ? 'coding'
-          : question.questionType === 'system-design'
-          ? 'architecture_project'
-          : 'conceptual'
-      setCurrentQuestion(question.text, mappedCategory)
-    })
-
-    const unsubScreenshotNoQuestion = window.api.onScreenshotNoQuestion((data) => {
-      console.log('No question detected in screenshot:', data.message)
-      setError(data.message)
-    })
-
-    const unsubAppLog = window.api.onAppLog((log) => {
-      addLog(log)
-    })
-
-    // Global Stealth Shortcuts (Cmd/Ctrl + Shift + S / C)
-    const unsubTriggerScreenshotSolve = window.api.onTriggerScreenshotSolve(async () => {
-      try {
-        setError(null)
-        setProcessingScreenshot(true)
-        const captureResult = await window.api.captureScreenshot()
-        if (captureResult.success && captureResult.imageData) {
-          const analysisResult = await window.api.analyzeScreenshot(captureResult.imageData)
-          if (!analysisResult.success) {
-            setError(analysisResult.error || 'Failed to analyze screenshot')
-          }
+    window.api
+      .getSettingsSnapshot()
+      .then((snap) => {
+        setSettings(snap.settings)
+        setSecurityMeta(snap.securityWarning, snap.storageBackend)
+        if (snap.settings.uiLanguage && i18n.language !== snap.settings.uiLanguage) {
+          i18n.changeLanguage(snap.settings.uiLanguage)
         }
-      } catch (err: any) {
-        console.error('Stealth screenshot hotkey error:', err)
-      } finally {
-        setProcessingScreenshot(false)
-      }
-    })
+      })
+      .catch((err) => console.error('Failed to load settings:', err))
 
-    const unsubTriggerStealthClear = window.api.onTriggerStealthClear(async () => {
-      try {
-        await window.api.clearHistory()
-        clearAll()
-      } catch (err) {
-        console.error('Stealth clear error:', err)
-      }
-    })
+    window.api
+      .getRecentLogs()
+      .then((recent) => setLogs(recent))
+      .catch(() => undefined)
+  }, [setSettings, setSecurityMeta, setLogs])
+
+  useEffect(() => {
+    const unsubs = [
+      window.api.onTranscript((event) => {
+        if (event.isFinal) {
+          addTranscript({
+            text: event.text,
+            timestamp: event.timestamp || Date.now(),
+            isFinal: true,
+            speaker: event.speaker || 'interviewer'
+          })
+          setCurrentTranscript('')
+        } else {
+          setCurrentTranscript(event.text)
+        }
+      }),
+      window.api.onSpeechStarted(() => setSpeaking(true)),
+      window.api.onUtteranceEnd(() => setSpeaking(false)),
+      window.api.onCandidateSpeaking((speaking) => setCandidateSpeaking(speaking)),
+      window.api.onQuestionDetected((q) => {
+        setCurrentQuestion(q.text, q.category, q.isContinuation, 'audio')
+      }),
+      window.api.onAnswerStream((chunk) => updateCurrentAnswer(chunk)),
+      window.api.onAnswerComplete((_ans, meta) => {
+        finalizeAnswer(meta)
+      }),
+      window.api.onCaptureError((msg) => {
+        setError(msg)
+        setCapturing(false)
+      }),
+      window.api.onCaptureStatusChanged((capturing) => setCapturing(capturing)),
+      window.api.onAnswerError((msg) => {
+        setError(`Answer generation failed: ${msg}`)
+        finalizeAnswer()
+      }),
+      window.api.onQuestionDetectedFromImage((q) => {
+        const mapped =
+          q.questionType === 'leetcode'
+            ? 'coding'
+            : q.questionType === 'system-design'
+              ? 'architecture_project'
+              : 'conceptual'
+        setCurrentQuestion(q.text, mapped, false, 'screenshot')
+      }),
+      window.api.onScreenshotNoQuestion((data) => setError(data.message)),
+      window.api.onAppLog((log) => addLog(log)),
+      window.api.onSettingsUpdated((next) => {
+        setSettings(next)
+        if (next.uiLanguage && i18n.language !== next.uiLanguage) {
+          i18n.changeLanguage(next.uiLanguage)
+        }
+      }),
+      window.api.onClickThroughChanged((val) => setClickThrough(val)),
+      window.api.onTriggerScreenshotSolve(() => {
+        optionsRef.current?.onTriggerScreenshot?.()
+      }),
+      window.api.onTriggerToggleCapture(() => {
+        optionsRef.current?.onToggleCapture?.()
+      }),
+      window.api.onTriggerStealthClear(async () => {
+        try {
+          await window.api.clearHistory()
+          clearAll()
+        } catch (err) {
+          console.error('Stealth clear error:', err)
+        }
+      }),
+      window.api.onSystemPowerEvent((event) => {
+        if (event === 'resume') {
+          window.api.sendRendererLog({
+            level: 'info',
+            source: 'Power',
+            message: 'System woke from sleep — check active audio capture if STT paused.'
+          })
+        }
+      }),
+      window.api.onRegionSelected(async ({ bounds, rawImage }) => {
+        try {
+          setError(null)
+          const cropped = await window.api.cropScreenshot(rawImage, bounds)
+          if (!cropped.success || !cropped.imageData) {
+            if (!cropped.canceled) setError(cropped.error || 'Region crop failed')
+            return
+          }
+          const latestSettings = useInterviewStore.getState().settings
+          if (latestSettings.showScreenPreview) {
+            await window.api.openScreenPreview({
+              imageData: cropped.imageData,
+              timestamp: Date.now()
+            })
+            return
+          }
+          setProcessingScreenshot(true)
+          const analysis = await window.api.analyzeScreenshot(cropped.imageData)
+          if (!analysis.success && analysis.error !== 'Analysis canceled') {
+            setError(analysis.error || 'Failed to analyze screenshot')
+          } else if (analysis.success && !analysis.isQuestion) {
+            setError(analysis.message || 'No interview question detected.')
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Region screenshot error')
+        } finally {
+          setProcessingScreenshot(false)
+        }
+      }),
+      window.api.onPreviewAnalyzeConfirmed(async (data) => {
+        try {
+          setError(null)
+          setProcessingScreenshot(true)
+          const analysis = await window.api.analyzeScreenshot(data.imageData)
+          if (!analysis.success && analysis.error !== 'Analysis canceled') {
+            setError(analysis.error || 'Failed to analyze screenshot')
+          } else if (analysis.success && !analysis.isQuestion) {
+            setError(analysis.message || 'No interview question detected.')
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Screenshot analysis failed')
+        } finally {
+          setProcessingScreenshot(false)
+        }
+      })
+    ]
 
     return () => {
-      console.log('Cleaning up IPC event listeners')
-      unsubTranscript()
-      unsubSpeechStarted()
-      unsubUtteranceEnd()
-      unsubCandidateSpeaking()
-      unsubQuestionDetected()
-      unsubAnswerStream()
-      unsubAnswerComplete()
-      unsubCaptureError()
-      unsubAnswerError()
-      unsubQuestionDetectedFromImage()
-      unsubScreenshotNoQuestion()
-      unsubAppLog()
-      unsubTriggerScreenshotSolve()
-      unsubTriggerStealthClear()
-      listenersSetUp.current = false
+      unsubs.forEach((fn) => fn())
     }
   }, [
     addTranscript,
@@ -173,7 +187,9 @@ export function useInterviewEvents(): void {
     setError,
     setCapturing,
     setProcessingScreenshot,
+    setClickThrough,
     clearAll,
+    setSettings,
     addLog
   ])
 }
