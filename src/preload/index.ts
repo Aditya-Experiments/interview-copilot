@@ -46,6 +46,8 @@ const api = {
   startCapture: (): Promise<{ success: boolean }> => ipcRenderer.invoke('start-capture'),
   stopCapture: (): Promise<{ success: boolean }> => ipcRenderer.invoke('stop-capture'),
   getCaptureStatus: (): Promise<boolean> => ipcRenderer.invoke('get-capture-status'),
+  reconnectStt: (): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke('reconnect-stt'),
   sendAudioData: (audioData: ArrayBuffer): void => ipcRenderer.send('audio-data', audioData),
   sendCandidateSpeakingState: (isSpeaking: boolean, wasAnswer?: boolean): void =>
     ipcRenderer.send('candidate-speaking-state', isSpeaking, wasAnswer),

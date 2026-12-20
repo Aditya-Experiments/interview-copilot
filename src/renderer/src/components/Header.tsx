@@ -12,11 +12,14 @@ import {
   Terminal,
   X
 } from 'lucide-react'
+import { useState } from 'react'
 import { useInterviewStore } from '../store/interviewStore'
+import { ConfirmDialog } from './ui/ConfirmDialog'
 
 export function Header(): React.JSX.Element {
   const {
     settings,
+    isCapturing,
     updateSettings,
     setShowSettings,
     showHistory,
@@ -26,6 +29,7 @@ export function Header(): React.JSX.Element {
     showDevLogs,
     setShowDevLogs
   } = useInterviewStore()
+  const [confirmDashboardOpen, setConfirmDashboardOpen] = useState(false)
 
   const isAlwaysOnTop = settings.alwaysOnTop
 
@@ -61,7 +65,10 @@ export function Header(): React.JSX.Element {
 
       <div className="flex items-center gap-1 app-no-drag">
         <button
-          onClick={() => window.api.openDashboard()}
+          onClick={() => {
+            if (isCapturing) setConfirmDashboardOpen(true)
+            else window.api.openDashboard()
+          }}
           className="p-1.5 rounded hover:bg-dark-700 transition-colors text-dark-400 hover:text-blue-400"
           title="Open Dashboard (Knowledge Base, Mock Practice, Sessions, Permissions)"
         >
@@ -136,6 +143,20 @@ export function Header(): React.JSX.Element {
           <X size={14} />
         </button>
       </div>
+
+      <ConfirmDialog
+        open={confirmDashboardOpen}
+        onOpenChange={setConfirmDashboardOpen}
+        title="Open Dashboard during live interview?"
+        description={
+          (settings.hideDashboardFromCapture ?? true)
+            ? 'Dashboard is hidden from screen sharing, but opening it will move keyboard focus away from your meeting/browser window.'
+            : 'WARNING: Dashboard screen-share protection is currently OFF. Opening it will make it visible on screen share!'
+        }
+        confirmLabel="Open Anyway"
+        danger={!(settings.hideDashboardFromCapture ?? true)}
+        onConfirm={() => window.api.openDashboard()}
+      />
     </header>
   )
 }

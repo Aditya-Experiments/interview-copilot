@@ -5,6 +5,7 @@ import {
   Loader2,
   Mic,
   Play,
+  RefreshCw,
   Square,
   Trash2,
   Volume2,
@@ -135,6 +136,16 @@ export function StatusBar(): React.JSX.Element {
                 <Camera className="w-3.5 h-3.5" />
               </button>
             </>
+          )}
+
+          {isCapturing && (
+            <button
+              onClick={() => window.api.reconnectStt()}
+              className="p-1.5 rounded-md text-xs bg-dark-800 text-dark-300 hover:bg-dark-700 hover:text-emerald-300 border border-dark-700"
+              title="Reconnect STT stream without ending session"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
           )}
 
           <button

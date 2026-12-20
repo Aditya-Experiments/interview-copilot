@@ -63,6 +63,41 @@ export function chunkText(
   return results
 }
 
+const KEYTERM_STOPWORDS = new Set([
+  'THE', 'AND', 'FOR', 'WITH', 'FROM', 'THIS', 'THAT', 'WILL', 'HAVE', 'YOUR',
+  'YOU', 'ARE', 'WAS', 'WERE', 'NOT', 'BUT', 'ALL', 'CAN', 'HAS', 'HAD', 'OUR',
+  'OUT', 'JOB', 'ROLE', 'TEAM', 'WORK', 'DATA', 'CODE', 'API', 'HTTP', 'JSON',
+  'REST', 'CSS', 'HTML', 'PDF', 'TXT', 'DOC', 'EXPERIENCE', 'SENIOR', 'ENGINEER',
+  'SOFTWARE', 'DEVELOPER', 'PROJECT', 'SYSTEM', 'DESIGN', 'INTERVIEW', 'RESUME'
+])
+
+/**
+ * Extracts high-signal technical vocabulary (acronyms, camelCase, PascalCase, hyphenated stack terms)
+ * for Whisper prompt hints and Deepgram Nova-3 keyterm prompting.
+ * Plain terms only (strips ':' weights required by Nova-3).
+ */
+export function extractKeytermsFromText(text: string, limit = 30): string[] {
+  if (!text) return []
+  const seen = new Map<string, string>()
+  const add = (raw: string): void => {
+    const cleaned = raw.replace(/[:;,()[\]{}"'<>]+/g, '').trim()
+    if (cleaned.length < 2 || cleaned.length > 36) return
+    const upper = cleaned.toUpperCase()
+    if (KEYTERM_STOPWORDS.has(upper)) return
+    if (/^\d+$/.test(cleaned)) return
+    if (!seen.has(upper)) seen.set(upper, cleaned)
+  }
+
+  // Match camelCase / PascalCase / acronyms / dotted & symbol tech names (e.g., PostgreSQL, FastAPI, Node.js, C++, C#, .NET, gRPC)
+  const techPattern =
+    /(?:^|[\s,;/()[\]{}])([A-Za-z]*[a-z][A-Z][A-Za-z0-9]*|[A-Z]{2,8}|[A-Za-z]+\.[JjTt][Ss]|C\+\+|C#|\.NET|K8s)(?=$|[\s,.;:!?/()[\]{}])/g
+  for (const m of text.matchAll(techPattern)) {
+    if (m[1]) add(m[1])
+    if (seen.size >= limit) break
+  }
+  return Array.from(seen.values()).slice(0, limit)
+}
+
 // Standard wink-nlp-utils prep pipeline: lowerCase -> tokenize0 -> removeWords -> stem
 const bm25PrepTasks = [
   nlp.string.lowerCase,
@@ -437,5 +472,46 @@ export class LocalKnowledgeBase {
     }
 
     return parts.join('\n\n').slice(0, 4500)
+  }
+
+  /**
+   * Builds deduplicated STT vocabulary keyterms from the active profile, extra user input, and fallback resume.
+   */
+  getSttKeyterms(profileId?: string, extraCsv = '', fallbackResume = '', limit = 40): string[] {
+    const out = new Map<string, string>()
+    const push = (term: string): void => {
+      const cleaned = term.replace(/:.*$/, '').replace(/[;,()[\]{}"'<>]+/g, '').trim()
+      if (cleaned.length < 2 || cleaned.length > 40) return
+      const key = cleaned.toLowerCase()
+      if (!out.has(key)) out.set(key, cleaned)
+    }
+
+    // User-entered terms always get top priority
+    for (const part of (extraCsv || '').split(/[,\n]+/)) {
+      push(part)
+    }
+
+    if (profileId) {
+      const profile = this.getProfile(profileId)
+      if (profile) {
+        if (profile.company) push(profile.company)
+        const docText = this.data.documents
+          .filter((d) => d.profileId === profileId)
+          .map((d) => d.rawText.slice(0, 4000))
+          .join('\n')
+        const combined = [profile.role, profile.resumeText, profile.jobDescription, docText].join('\n')
+        for (const t of extractKeytermsFromText(combined, limit)) {
+          push(t)
+          if (out.size >= limit) break
+        }
+      }
+    } else if (fallbackResume) {
+      for (const t of extractKeytermsFromText(fallbackResume, limit)) {
+        push(t)
+        if (out.size >= limit) break
+      }
+    }
+
+    return Array.from(out.values()).slice(0, limit)
   }
 }

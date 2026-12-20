@@ -329,6 +329,9 @@ export function initializeIpcHandlers(
     if (updates.hideDockIcon !== undefined) {
       windowController?.applyDockVisibility(next.hideDockIcon)
     }
+    if (updates.hideDashboardFromCapture !== undefined) {
+      windowController?.setHideDashboardFromCapture(next.hideDashboardFromCapture)
+    }
     if (
       updates.audioConfig?.useSystemPicker !== undefined &&
       updates.audioConfig.useSystemPicker !== prev?.audioConfig.useSystemPicker
@@ -461,46 +464,91 @@ export function initializeIpcHandlers(
       questionDetector?.removeAllListeners()
 
       const pauseThreshold = Math.max(800, settings.pauseThreshold || 1500)
+      const whisperSilenceMs = Math.max(400, Math.min(2000, settings.whisperSilenceMs || 750))
+      const deepgramModel = settings.deepgramModel || 'nova-3'
       const sttLang = settings.sttLanguage || 'auto'
+      const keyterms =
+        knowledgeBase?.getSttKeyterms(
+          settings.activeProfileId,
+          settings.sttKeyterms,
+          settings.resumeDescription,
+          40
+        ) || []
       const groqKey = settings.groqApiKeys[0] || ''
       const openaiKey = settings.openaiApiKeys[0] || ''
       const geminiKey = settings.geminiApiKeys[0] || ''
       const deepgramKey = settings.deepgramApiKeys[0] || ''
 
+      if (keyterms.length > 0) {
+        sendAppLog('info', 'STT', `Loaded ${keyterms.length} vocabulary keyterms for accuracy boost`)
+      }
+
       if (settings.sttProvider === 'deepgram' && deepgramKey) {
-        sendAppLog('info', 'STT', 'Initializing Deepgram Nova-2 WebSocket...')
+        sendAppLog('info', 'STT', `Initializing Deepgram ${deepgramModel} WebSocket (lang: ${sttLang})...`)
         deepgramService = new DeepgramService({
           apiKey: deepgramKey,
+          model: deepgramModel,
           language: sttLang === 'auto' ? 'multi' : sttLang,
           endpointing: pauseThreshold,
-          utteranceEndMs: pauseThreshold
+          utteranceEndMs: pauseThreshold,
+          keyterms
         })
         activeSttService = deepgramService
       } else if (settings.sttProvider === 'gemini' && geminiKey) {
-        sendAppLog('info', 'STT', `Initializing Gemini Audio STT (lang: ${sttLang})...`)
-        whisperService = new WhisperService({ apiKey: geminiKey, language: sttLang })
+        sendAppLog('info', 'STT', `Initializing Gemini Audio STT (lang: ${sttLang}, silence: ${whisperSilenceMs}ms)...`)
+        whisperService = new WhisperService({
+          apiKey: geminiKey,
+          language: sttLang,
+          silenceThresholdMs: whisperSilenceMs,
+          keyterms
+        })
         activeSttService = whisperService
       } else if (settings.sttProvider === 'openai' && openaiKey) {
-        sendAppLog('info', 'STT', `Initializing OpenAI Whisper STT (lang: ${sttLang})...`)
-        whisperService = new WhisperService({ apiKey: openaiKey, model: 'whisper-1', language: sttLang })
+        sendAppLog('info', 'STT', `Initializing OpenAI Whisper STT (lang: ${sttLang}, silence: ${whisperSilenceMs}ms)...`)
+        whisperService = new WhisperService({
+          apiKey: openaiKey,
+          model: 'whisper-1',
+          language: sttLang,
+          silenceThresholdMs: whisperSilenceMs,
+          keyterms
+        })
         activeSttService = whisperService
       } else if (groqKey) {
-        sendAppLog('info', 'STT', `Initializing Groq Whisper (whisper-large-v3, lang: ${sttLang})...`)
-        whisperService = new WhisperService({ apiKey: groqKey, model: 'whisper-large-v3', language: sttLang })
+        sendAppLog('info', 'STT', `Initializing Groq Whisper (whisper-large-v3, lang: ${sttLang}, silence: ${whisperSilenceMs}ms)...`)
+        whisperService = new WhisperService({
+          apiKey: groqKey,
+          model: 'whisper-large-v3',
+          language: sttLang,
+          silenceThresholdMs: whisperSilenceMs,
+          keyterms
+        })
         activeSttService = whisperService
       } else if (deepgramKey) {
         deepgramService = new DeepgramService({
           apiKey: deepgramKey,
+          model: deepgramModel,
           language: sttLang === 'auto' ? 'multi' : sttLang,
           endpointing: pauseThreshold,
-          utteranceEndMs: pauseThreshold
+          utteranceEndMs: pauseThreshold,
+          keyterms
         })
         activeSttService = deepgramService
       } else if (geminiKey) {
-        whisperService = new WhisperService({ apiKey: geminiKey, language: sttLang })
+        whisperService = new WhisperService({
+          apiKey: geminiKey,
+          language: sttLang,
+          silenceThresholdMs: whisperSilenceMs,
+          keyterms
+        })
         activeSttService = whisperService
       } else if (openaiKey) {
-        whisperService = new WhisperService({ apiKey: openaiKey, model: 'whisper-1', language: sttLang })
+        whisperService = new WhisperService({
+          apiKey: openaiKey,
+          model: 'whisper-1',
+          language: sttLang,
+          silenceThresholdMs: whisperSilenceMs,
+          keyterms
+        })
         activeSttService = whisperService
       } else {
         throw new Error('No STT API key configured (Groq, Deepgram, Gemini, or OpenAI).')
@@ -569,6 +617,14 @@ export function initializeIpcHandlers(
         sendAppLog('success', 'STT', 'STT engine connected and listening')
       })
 
+      activeSttService.on('reconnecting', (info?: { attempt: number; delayMs: number }) => {
+        sendAppLog(
+          'warn',
+          'STT',
+          `Connection dropped — reconnecting STT (attempt ${info?.attempt ?? 1}${info?.delayMs ? `, in ${info.delayMs}ms` : ''})...`
+        )
+      })
+
       activeSttService.on('error', (error: unknown) => {
         const msg = error instanceof Error ? error.message : String(error)
         sendAppLog('error', 'STT', msg)
@@ -594,12 +650,17 @@ export function initializeIpcHandlers(
 
       await activeSttService.start()
       isCapturing = true
+      windowController?.setCapturing(true)
+      if (settings.autoHideDashboardOnStart ?? true) {
+        windowController?.hideDashboard()
+      }
       windowController?.updateTrayMenu(true)
       windowController?.broadcast('capture-status-changed', true)
       sendAppLog('success', 'System', 'Audio capture active')
       return { success: true }
     } catch (error: any) {
       isCapturing = false
+      windowController?.setCapturing(false)
       windowController?.updateTrayMenu(false)
       const msg = error?.message || error?.error?.message || 'Failed to start capture'
       sendAppLog('error', 'System', `Failed to start capture: ${msg}`)
@@ -609,6 +670,7 @@ export function initializeIpcHandlers(
 
   ipcMain.handle('stop-capture', async () => {
     isCapturing = false
+    windowController?.setCapturing(false)
     windowController?.updateTrayMenu(false)
     if (utteranceDebounceTimer) {
       clearTimeout(utteranceDebounceTimer)
@@ -632,6 +694,30 @@ export function initializeIpcHandlers(
   })
 
   ipcMain.handle('get-capture-status', () => isCapturing)
+
+  ipcMain.handle('reconnect-stt', async () => {
+    try {
+      if (!isCapturing || !activeSttService) {
+        return { success: false, error: 'No active capture session.' }
+      }
+      if (deepgramService) {
+        await deepgramService.forceReconnect()
+        sendAppLog('success', 'STT', 'Deepgram WebSocket reconnected manually')
+        return { success: true }
+      }
+      if (whisperService) {
+        whisperService.stop()
+        whisperService.start()
+        sendAppLog('success', 'STT', 'Whisper audio buffer reset and listening')
+        return { success: true }
+      }
+      return { success: false, error: 'No STT engine active.' }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to reconnect STT'
+      sendAppLog('error', 'STT', msg)
+      return { success: false, error: msg }
+    }
+  })
 
   ipcMain.on('audio-data', (_event, audioData: ArrayBuffer) => {
     if (activeSttService && isCapturing) {

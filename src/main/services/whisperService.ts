@@ -14,6 +14,37 @@ export interface WhisperConfig {
   apiKey: string
   model?: string
   language?: SttLanguage | string
+  silenceThresholdMs?: number
+  keyterms?: string[]
+}
+
+/**
+ * Computes Whisper prompt hint combining domain vocabulary and trailing transcript context.
+ * Keeps total length compact (< 600 chars) so Whisper stays fast and focused.
+ */
+export function buildWhisperPrompt(
+  keyterms: string[] = [],
+  previousTail = '',
+  explicitLang?: string
+): string {
+  const parts: string[] = []
+  if (explicitLang === 'hi') {
+    parts.push('Hindi and English technical interview conversation (Hinglish).')
+  } else {
+    parts.push('Technical software engineering job interview discussion.')
+  }
+
+  const vocab = keyterms.map((t) => t.trim()).filter(Boolean).slice(0, 30)
+  if (vocab.length > 0) {
+    parts.push(`Terms: ${vocab.join(', ')}.`)
+  }
+
+  const tail = previousTail.trim().slice(-160)
+  if (tail) {
+    parts.push(tail)
+  }
+
+  return parts.join(' ').slice(0, 600)
 }
 
 export class WhisperService extends EventEmitter {
@@ -26,12 +57,15 @@ export class WhisperService extends EventEmitter {
   private isRunning = false
   private processInterval: NodeJS.Timeout | null = null
   private lastAudioTime = 0
+  private lastTranscriptTail = ''
+
+  // Adaptive ambient noise floor (EMA updated strictly on quiet frames)
+  private noiseFloorRms = 120
   private readonly SAMPLE_RATE = 16000
   private readonly BYTES_PER_SAMPLE = 2 // 16-bit mono PCM
   private readonly PRE_ROLL_MAX_BYTES = 16000 * 2 * 0.25 // 250ms pre-roll ring buffer
-  private readonly MIN_AUDIO_DURATION_MS = 400
-  private readonly SILENCE_THRESHOLD_MS = 400
-  private readonly MAX_BUFFER_DURATION_MS = 15000
+  private readonly MIN_AUDIO_DURATION_MS = 450
+  private readonly MAX_BUFFER_DURATION_MS = 18000
 
   constructor(config: WhisperConfig) {
     super()
@@ -45,6 +79,22 @@ export class WhisperService extends EventEmitter {
     } else if (apiKeyTrimmed.startsWith('sk-')) {
       this.client = new OpenAI({ apiKey: apiKeyTrimmed })
     }
+  }
+
+  public updateKeyterms(keyterms: string[]): void {
+    this.config.keyterms = keyterms
+  }
+
+  public getSilenceThresholdMs(): number {
+    return Math.max(400, Math.min(2000, this.config.silenceThresholdMs ?? 750))
+  }
+
+  public getNoiseFloor(): number {
+    return this.noiseFloorRms
+  }
+
+  public computeThreshold(): number {
+    return Math.max(240, Math.min(900, this.noiseFloorRms * 2.6))
   }
 
   start(): void {
@@ -88,7 +138,6 @@ export class WhisperService extends EventEmitter {
     if (!buffer || buffer.length < this.BYTES_PER_SAMPLE) return
 
     if (this.hasAudio(buffer)) {
-      // Prepend pre-roll ring buffer on speech onset so first syllables are not clipped
       if (this.audioBuffer.length === 0 && this.preRollBuffer.length > 0) {
         this.audioBuffer.push(...this.preRollBuffer)
         this.preRollBuffer = []
@@ -97,7 +146,6 @@ export class WhisperService extends EventEmitter {
       this.audioBuffer.push(buffer)
       this.lastAudioTime = Date.now()
     } else if (this.audioBuffer.length === 0) {
-      // Keep rolling 250ms window of quiet audio prior to speech onset
       this.preRollBuffer.push(buffer)
       this.preRollBytes += buffer.length
       while (this.preRollBytes > this.PRE_ROLL_MAX_BYTES && this.preRollBuffer.length > 0) {
@@ -108,7 +156,8 @@ export class WhisperService extends EventEmitter {
   }
 
   /**
-   * RMS energy voice activity check with safe empty-buffer guard.
+   * Adaptive RMS energy voice activity check with safe empty-buffer guard.
+   * Updates the ambient noise floor strictly on non-speech frames.
    */
   public hasAudio(buffer: Buffer): boolean {
     const samples = Math.floor(buffer.length / this.BYTES_PER_SAMPLE)
@@ -121,7 +170,16 @@ export class WhisperService extends EventEmitter {
     }
 
     const rms = Math.sqrt(sum / samples)
-    return rms > 350
+    const threshold = this.computeThreshold()
+    if (rms >= threshold) {
+      return true
+    }
+
+    // Track quiet ambient floor slowly (clamp [60, 450] so floor stays reasonable)
+    const alpha = 0.08
+    const clampedRms = Math.max(60, Math.min(450, rms))
+    this.noiseFloorRms = this.noiseFloorRms * (1 - alpha) + clampedRms * alpha
+    return false
   }
 
   private getBufferDurationMs(): number {
@@ -137,7 +195,7 @@ export class WhisperService extends EventEmitter {
     const timeSinceLastAudio = Date.now() - this.lastAudioTime
 
     const hasEnoughAudio = bufferDuration >= this.MIN_AUDIO_DURATION_MS
-    const hasSilence = timeSinceLastAudio >= this.SILENCE_THRESHOLD_MS
+    const hasSilence = timeSinceLastAudio >= this.getSilenceThresholdMs()
     const bufferTooLarge = bufferDuration >= this.MAX_BUFFER_DURATION_MS
 
     if ((hasEnoughAudio && hasSilence) || bufferTooLarge) {
@@ -166,6 +224,11 @@ export class WhisperService extends EventEmitter {
       const isOpenAI = apiKeyTrimmed.startsWith('sk-')
       const langPref = (this.config.language || 'auto').trim().toLowerCase()
       const explicitLang = langPref && langPref !== 'auto' ? langPref : undefined
+      const promptHint = buildWhisperPrompt(
+        this.config.keyterms || [],
+        this.lastTranscriptTail,
+        explicitLang
+      )
 
       if (isGroq || isOpenAI) {
         if (!this.client) {
@@ -173,7 +236,6 @@ export class WhisperService extends EventEmitter {
         }
 
         const sttModel = isGroq ? 'whisper-large-v3' : this.config.model || 'whisper-1'
-        // Stream WAV directly from memory — zero temp files leaked to os.tmpdir()
         const fileUpload = await toFile(wavBuffer, `chunk_${Date.now()}.wav`, {
           type: 'audio/wav'
         })
@@ -182,16 +244,11 @@ export class WhisperService extends EventEmitter {
           file: fileUpload,
           model: sttModel,
           temperature: 0.0,
+          prompt: promptHint,
           response_format: 'json'
         }
         if (explicitLang) {
           req.language = explicitLang
-        }
-        if (explicitLang === 'hi') {
-          req.prompt =
-            'Hindi and English interview conversation, bilingual transcription in Devanagari and English.'
-        } else {
-          req.prompt = 'Technical software engineering job interview discussion.'
         }
 
         const transcription = await this.client.audio.transcriptions.create(req)
@@ -201,6 +258,10 @@ export class WhisperService extends EventEmitter {
         const langInstruction = explicitLang
           ? `Transcribe this spoken audio verbatim in language code "${explicitLang}".`
           : 'Transcribe this spoken audio verbatim in the language spoken (English, Hindi/Hinglish, etc.).'
+        const vocabNote =
+          this.config.keyterms && this.config.keyterms.length > 0
+            ? ` Domain terms to spell accurately: ${this.config.keyterms.slice(0, 25).join(', ')}.`
+            : ''
         const parts = [
           {
             inlineData: {
@@ -209,7 +270,7 @@ export class WhisperService extends EventEmitter {
             }
           },
           {
-            text: `${langInstruction} Do not translate. Output ONLY the transcribed text. If there is only silence or noise, output nothing.`
+            text: `${langInstruction}${vocabNote} Do not translate. Output ONLY the transcribed text. If there is only silence or noise, output nothing.`
           }
         ]
 
@@ -232,6 +293,7 @@ export class WhisperService extends EventEmitter {
       }
 
       if (text && !this.isNoise(text, explicitLang)) {
+        this.lastTranscriptTail = `${this.lastTranscriptTail} ${text}`.trim().slice(-200)
         const event: TranscriptEvent = {
           text,
           isFinal: true,
@@ -239,7 +301,6 @@ export class WhisperService extends EventEmitter {
           alreadySegmented: true
         }
         this.emit('transcript', event)
-        // Signal that Whisper already segmented this utterance on silence
         this.emit('utteranceEnd', { alreadySegmented: true })
       }
     } catch (error) {
@@ -253,7 +314,6 @@ export class WhisperService extends EventEmitter {
     const trimmed = text.trim()
     if (!trimmed || trimmed.length <= 1) return true
 
-    // Only strip spurious CJK/Cyrillic hallucinations when the user explicitly selected English/Hindi
     if (
       (explicitLang === 'en' || explicitLang === 'hi') &&
       /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff\u0400-\u04ff]/.test(trimmed)

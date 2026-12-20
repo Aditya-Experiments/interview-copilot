@@ -27,6 +27,8 @@ export class WindowController {
   private _alwaysOnTop = true
   private _isClickThrough = false
   private _isQuitting = false
+  private _isCapturing = false
+  private _hideDashboardFromCapture = true
 
   private pendingRegionPayload: { imageData: string; displayId: string; scaleFactor: number } | null =
     null
@@ -54,6 +56,29 @@ export class WindowController {
 
   public setQuitting(value: boolean): void {
     this._isQuitting = value
+  }
+
+  public isCapturing(): boolean {
+    return this._isCapturing
+  }
+
+  public setCapturing(value: boolean): void {
+    this._isCapturing = value
+  }
+
+  public setHideDashboardFromCapture(hide: boolean): void {
+    this._hideDashboardFromCapture = Boolean(hide)
+    const dash = this.getDashboardWindow()
+    if (dash) {
+      dash.setContentProtection(this._hideDashboardFromCapture)
+    }
+  }
+
+  public hideDashboard(): void {
+    const dash = this.getDashboardWindow()
+    if (dash && dash.isVisible()) {
+      dash.hide()
+    }
   }
 
   public getOverlayWindow(): BrowserWindow | null {
@@ -185,12 +210,17 @@ export class WindowController {
 
   public reapplyPlatformProtections(): void {
     const win = this.getOverlayWindow()
-    if (!win) return
-    win.setContentProtection(true)
-    if (this._alwaysOnTop) {
-      this.applyOverlayLayering(win, true)
+    if (win) {
+      win.setContentProtection(true)
+      if (this._alwaysOnTop) {
+        this.applyOverlayLayering(win, true)
+      }
+      this.ensureOverlayOnScreen()
     }
-    this.ensureOverlayOnScreen()
+    const dash = this.getDashboardWindow()
+    if (dash) {
+      dash.setContentProtection(this._hideDashboardFromCapture)
+    }
   }
 
   public ensureOverlayOnScreen(): void {
@@ -260,6 +290,8 @@ export class WindowController {
       if (win.isFocused()) win.blur()
       win.setOpacity(0)
       win.setIgnoreMouseEvents(true, { forward: true })
+      // Panic-hide Dashboard too so one hotkey clears everything from screen
+      this.hideDashboard()
     } else {
       this._isStealthHidden = false
       if (!win.isVisible()) win.showInactive()
@@ -290,6 +322,7 @@ export class WindowController {
   public openDashboard(initialTab?: string): BrowserWindow {
     const existing = this.getDashboardWindow()
     if (existing) {
+      existing.setContentProtection(this._hideDashboardFromCapture)
       if (existing.isMinimized()) existing.restore()
       existing.show()
       existing.focus()
@@ -316,8 +349,19 @@ export class WindowController {
     })
 
     this.dashboardWindow = win
+    // Protect Dashboard from Zoom/Meet/Teams screen capture by default
+    win.setContentProtection(this._hideDashboardFromCapture)
+
+    win.on('show', () => win.setContentProtection(this._hideDashboardFromCapture))
+    win.on('restore', () => win.setContentProtection(this._hideDashboardFromCapture))
+    win.on('focus', () => {
+      if (process.platform === 'win32') {
+        win.setContentProtection(this._hideDashboardFromCapture)
+      }
+    })
 
     win.once('ready-to-show', () => {
+      win.setContentProtection(this._hideDashboardFromCapture)
       win.show()
       if (initialTab) {
         win.webContents.send('dashboard-navigate', initialTab)

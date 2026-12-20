@@ -42,6 +42,11 @@ const OPENAI_MODELS: ModelOption[] = [
   { id: 'o3-mini', name: 'o3-mini (Advanced Reasoning)' }
 ]
 
+const DEEPGRAM_MODELS: ModelOption[] = [
+  { id: 'nova-3', name: 'Nova-3 (Best Accuracy + Keyterm Prompting - Recommended)' },
+  { id: 'nova-2', name: 'Nova-2 (Legacy Streaming)' }
+]
+
 const STT_LANGUAGES: Array<{ id: SttLanguage; label: string }> = [
   { id: 'auto', label: 'Auto-Detect (Recommended)' },
   { id: 'en', label: 'English' },
@@ -292,7 +297,7 @@ export function SettingsForm({
                 className="w-full px-2.5 py-2 bg-dark-900 border border-dark-600 rounded-lg text-xs text-dark-100"
               >
                 <option value="groq">Groq Whisper (whisper-large-v3)</option>
-                <option value="deepgram">Deepgram Nova-2 (Live WS)</option>
+                <option value="deepgram">Deepgram Nova-3 / Nova-2 (Live WS)</option>
                 <option value="gemini">Google Gemini STT</option>
                 <option value="openai">OpenAI Whisper (whisper-1)</option>
               </select>
@@ -424,18 +429,24 @@ export function SettingsForm({
           modelLabel="OpenAI / GitHub Model"
         />
 
-        {/* Fix #1: Deepgram now uses KeyListEditor writing to deepgramApiKeys[]! */}
+        {/* Fix #1: Deepgram now uses KeyListEditor writing to deepgramApiKeys[] + Nova-3/Nova-2 selector! */}
         <KeyListEditor
-          title="Deepgram Nova-2 (Live WebSocket STT)"
+          title="Deepgram (Live WebSocket STT)"
           badge="Streaming"
           badgeColor="text-purple-400 bg-purple-400/10 border-purple-400/20"
           activeRole={local.sttProvider === 'deepgram' ? 'STT' : ''}
           linkText="Get Free Key →"
           linkUrl="https://console.deepgram.com/signup"
-          description="Low-latency word-by-word streaming transcription. Encrypted and persisted properly across restarts."
+          description="Low-latency word-by-word streaming transcription with auto-reconnect and Nova-3 keyterm prompting."
           keys={local.deepgramApiKeys}
           onChange={(keys) => setLocal({ ...local, deepgramApiKeys: keys })}
           placeholder="Enter Deepgram API Key"
+          modelId={local.deepgramModel || 'nova-3'}
+          onModelChange={(m) =>
+            setLocal({ ...local, deepgramModel: m as AppSettings['deepgramModel'] })
+          }
+          modelOptions={DEEPGRAM_MODELS}
+          modelLabel="Deepgram Model"
         />
 
         {/* Custom OpenAI-Compatible Endpoint (Ollama / LM Studio / Proxy) */}
@@ -593,6 +604,26 @@ export function SettingsForm({
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
+                checked={local.hideDashboardFromCapture ?? true}
+                onChange={(e) =>
+                  setLocal({ ...local, hideDashboardFromCapture: e.target.checked })
+                }
+              />
+              <span>Hide Dashboard from screen capture &amp; sharing</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={local.autoHideDashboardOnStart ?? true}
+                onChange={(e) =>
+                  setLocal({ ...local, autoHideDashboardOnStart: e.target.checked })
+                }
+              />
+              <span>Auto-hide Dashboard when starting interview</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
                 checked={local.autoStart}
                 onChange={(e) => setLocal({ ...local, autoStart: e.target.checked })}
               />
@@ -606,6 +637,41 @@ export function SettingsForm({
               />
               <span>Session-only keys (never write keys to disk)</span>
             </label>
+          </div>
+
+          <div className="space-y-1.5 pt-2 border-t border-dark-700">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-dark-200">Whisper Chunk Silence Window</span>
+              <span className="text-dark-400 font-mono">{local.whisperSilenceMs || 750}ms</span>
+            </div>
+            <input
+              type="range"
+              min="400"
+              max="1500"
+              step="50"
+              value={local.whisperSilenceMs || 750}
+              onChange={(e) => setLocal({ ...local, whisperSilenceMs: Number(e.target.value) })}
+              className="w-full accent-blue-500"
+            />
+            <p className="text-[11px] text-dark-500">
+              Higher values prevent mid-sentence splits when the interviewer pauses to breathe (recommended: 750ms).
+            </p>
+          </div>
+
+          <div className="space-y-1.5 pt-2 border-t border-dark-700">
+            <label className="text-xs font-semibold text-dark-200">
+              Custom STT Vocabulary / Jargon Boost (comma-separated)
+            </label>
+            <input
+              type="text"
+              value={local.sttKeyterms || ''}
+              onChange={(e) => setLocal({ ...local, sttKeyterms: e.target.value })}
+              placeholder="Kubernetes, gRPC, PostgreSQL, FastAPI, Redis, Stripe"
+              className="w-full px-3 py-1.5 bg-dark-900 border border-dark-600 rounded-lg text-xs text-dark-100"
+            />
+            <p className="text-[11px] text-dark-500">
+              Merged automatically with technical terms extracted from your active Knowledge Base Profile.
+            </p>
           </div>
 
           <div className="space-y-1.5 pt-2 border-t border-dark-700">

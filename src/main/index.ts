@@ -19,6 +19,11 @@ let settingsManager: SettingsManager | null = null
 
 app.on('second-instance', () => {
   if (!windowController) return
+  // Never pop visible Dashboard during a live interview if user accidentally relaunches the app
+  if (windowController.isCapturing()) {
+    logService.log('info', 'System', 'Ignored second-instance Dashboard pop during live interview')
+    return
+  }
   if (windowController.isStealthHidden()) {
     windowController.toggleStealthVisibility()
   }
@@ -107,6 +112,7 @@ app.whenReady().then(() => {
   }
   configureDisplayMediaHandler()
 
+  windowController.setHideDashboardFromCapture(initial.hideDashboardFromCapture ?? true)
   windowController.createOverlayWindow(initial.windowOpacity, initial.alwaysOnTop)
   if (initial.hideDockIcon) {
     windowController.applyDockVisibility(true)
@@ -168,6 +174,11 @@ app.whenReady().then(() => {
       windowController?.getOverlayWindow()?.webContents.send('trigger-toggle-capture')
     },
     openDashboard: () => {
+      // Prevent accidental Cmd/Ctrl+Shift+D from stealing focus mid-interview
+      if (windowController?.isCapturing()) {
+        logService.log('info', 'Shortcuts', 'Blocked accidental openDashboard hotkey during active interview')
+        return
+      }
       windowController?.openDashboard()
     }
   })

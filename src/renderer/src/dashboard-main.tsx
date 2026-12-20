@@ -4,6 +4,7 @@ import './i18n'
 import * as Tabs from '@radix-ui/react-tabs'
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
   GraduationCap,
   History,
@@ -93,8 +94,21 @@ function DashboardApp(): React.JSX.Element {
           })}
         </Tabs.List>
 
-        <div className="p-3 border-t border-dark-800 text-[10px] text-dark-500">
-          BYOK · Zero telemetry · Local storage
+        <div className="p-3 border-t border-dark-800 space-y-1.5">
+          {(settings?.hideDashboardFromCapture ?? true) ? (
+            <div className="flex items-center gap-1.5 text-[10px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 rounded-md px-2 py-1">
+              <ShieldCheck size={12} className="shrink-0" />
+              <span>Hidden from screen share</span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[10px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-md px-2 py-1">
+              <AlertTriangle size={12} className="shrink-0" />
+              <span>Visible in screen share!</span>
+            </div>
+          )}
+          <div className="text-[10px] text-dark-500">
+            BYOK · Zero telemetry · Local storage
+          </div>
         </div>
       </aside>
 

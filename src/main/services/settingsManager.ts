@@ -42,6 +42,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     'gpt-4o-mini',
   groqModel: process.env.GROQ_MODEL || process.env.VITE_GROQ_MODEL || 'qwen/qwen3.8-27b',
   geminiModel: process.env.GEMINI_MODEL || process.env.VITE_GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  deepgramModel: 'nova-3',
+  whisperSilenceMs: 750,
+  sttKeyterms: '',
   customBaseUrl: '',
   customModel: '',
 
@@ -51,6 +54,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   pauseThreshold: 1500,
   autoStart: false,
   hideDockIcon: false,
+  hideDashboardFromCapture: true,
+  autoHideDashboardOnStart: true,
   screenshotMode: 'region',
   showScreenPreview: true,
   resumeDescription: '',

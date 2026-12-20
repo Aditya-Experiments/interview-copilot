@@ -1,4 +1,5 @@
 export type SttProvider = 'groq' | 'deepgram' | 'gemini' | 'openai'
+export type DeepgramModel = 'nova-3' | 'nova-2'
 export type LlmProvider = 'groq' | 'gemini' | 'openai' | 'custom'
 export type VisionProvider = 'gemini' | 'openai' | 'groq' | 'custom'
 export type CodingLanguage = 'cpp' | 'python' | 'java'
@@ -81,6 +82,9 @@ export interface AppSettings {
   openaiModel: string
   groqModel: string
   geminiModel: string
+  deepgramModel: DeepgramModel
+  whisperSilenceMs: number
+  sttKeyterms: string
   customBaseUrl: string
   customModel: string
 
@@ -90,6 +94,8 @@ export interface AppSettings {
   pauseThreshold: number
   autoStart: boolean
   hideDockIcon: boolean
+  hideDashboardFromCapture: boolean
+  autoHideDashboardOnStart: boolean
   screenshotMode: ScreenshotMode
   showScreenPreview: boolean
   resumeDescription: string

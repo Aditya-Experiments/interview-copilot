@@ -8,7 +8,11 @@ vi.mock('electron', () => ({
   dialog: { showOpenDialog: vi.fn() }
 }))
 
-import { chunkText, LocalKnowledgeBase } from '../src/main/services/knowledgeBase'
+import {
+  chunkText,
+  extractKeytermsFromText,
+  LocalKnowledgeBase
+} from '../src/main/services/knowledgeBase'
 
 describe('LocalKnowledgeBase', () => {
   it('chunks text with overlap cleanly', () => {
@@ -55,8 +59,28 @@ describe('LocalKnowledgeBase', () => {
       const snippet = kb.buildContextSnippet(profile.id, 'Redis outage')
       expect(snippet).toContain('Senior Engineer at Acme')
       expect(snippet).toContain('Redis Caching Outage')
+
+      const keyterms = kb.getSttKeyterms(profile.id, 'GraphQL, Temporal:2.0')
+      expect(keyterms[0]).toBe('GraphQL')
+      expect(keyterms[1]).toBe('Temporal')
+      expect(keyterms).toContain('Acme')
+      expect(keyterms).toContain('PostgreSQL')
+      expect(keyterms.some((t) => t.includes(':'))).toBe(false)
     } finally {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
     }
+  })
+
+  it('extracts technical vocabulary including acronyms, camelCase, dotted, and symbol terms', () => {
+    const terms = extractKeytermsFromText(
+      'We migrated from .NET and C++ to FastAPI, PostgreSQL, Node.js, gRPC, and K8s.'
+    )
+    expect(terms).toContain('.NET')
+    expect(terms).toContain('C++')
+    expect(terms).toContain('FastAPI')
+    expect(terms).toContain('PostgreSQL')
+    expect(terms).toContain('Node.js')
+    expect(terms).toContain('gRPC')
+    expect(terms).toContain('K8s')
   })
 })
