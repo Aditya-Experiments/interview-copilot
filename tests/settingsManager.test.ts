@@ -66,4 +66,25 @@ describe('SettingsManager', () => {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
     }
   })
+
+  it('defaults hideDockIcon to true and migrates legacy false once while preserving future toggles', () => {
+    const tmp = path.join(os.tmpdir(), `ic-taskbar-${Date.now()}.json`)
+    try {
+      // Fresh install defaults to hidden from taskbar/dock
+      const fresh = new SettingsManager(tmp)
+      expect(fresh.getSettings().hideDockIcon).toBe(true)
+
+      // Legacy config saved with old default false (no migration flag) migrates once to true
+      fs.writeFileSync(tmp, JSON.stringify({ hideDockIcon: false }))
+      const migrated = new SettingsManager(tmp)
+      expect(migrated.getSettings().hideDockIcon).toBe(true)
+
+      // Explicit user choice after migration persists across reload
+      migrated.updateSettings({ hideDockIcon: false })
+      const reloaded = new SettingsManager(tmp)
+      expect(reloaded.getSettings().hideDockIcon).toBe(false)
+    } finally {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+    }
+  })
 })

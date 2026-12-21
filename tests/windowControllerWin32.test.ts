@@ -118,9 +118,8 @@ describe('WindowController Windows taskbar & stealth hiding', () => {
     })
   }
 
-  it('applies hideDockIcon (skipTaskbar) to both Overlay and Dashboard windows on Windows', () => {
+  it('defaults to hiding both Overlay and Dashboard from taskbar on Windows and respects toggles', () => {
     const wc = makeController()
-    wc.applyDockVisibility(true)
 
     const overlay = wc.createOverlayWindow(1, true) as any
     const dashboard = wc.openDashboard() as any
@@ -133,6 +132,32 @@ describe('WindowController Windows taskbar & stealth hiding', () => {
     wc.applyDockVisibility(false)
     expect(overlay.setSkipTaskbar).toHaveBeenLastCalledWith(false)
     expect(dashboard.setSkipTaskbar).toHaveBeenLastCalledWith(false)
+
+    wc.applyDockVisibility(true)
+    expect(overlay.setSkipTaskbar).toHaveBeenLastCalledWith(true)
+    expect(dashboard.setSkipTaskbar).toHaveBeenLastCalledWith(true)
+  })
+
+  it('re-enforces skipTaskbar after showInactive/show on ready-to-show and focus on Windows', () => {
+    const wc = makeController()
+    const overlay = wc.createOverlayWindow(1, true) as any
+    const readyCall = overlay.on.mock.calls.find(([ev]: [string]) => ev === 'ready-to-show')
+    const focusCall = overlay.on.mock.calls.find(([ev]: [string]) => ev === 'focus')
+    expect(readyCall).toBeTruthy()
+    expect(focusCall).toBeTruthy()
+
+    overlay.showInactive.mockClear()
+    overlay.setSkipTaskbar.mockClear()
+    readyCall[1]()
+    expect(overlay.showInactive).toHaveBeenCalledTimes(1)
+    expect(overlay.setSkipTaskbar).toHaveBeenCalledWith(true)
+    expect(overlay.showInactive.mock.invocationCallOrder[0]).toBeLessThan(
+      overlay.setSkipTaskbar.mock.invocationCallOrder[0]
+    )
+
+    overlay.setSkipTaskbar.mockClear()
+    focusCall[1]()
+    expect(overlay.setSkipTaskbar).toHaveBeenCalledWith(true)
   })
 
   it('hides Overlay from taskbar and Alt+Tab on Windows panic-hide and restores on unhide or opacityUp', () => {

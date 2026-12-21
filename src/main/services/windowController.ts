@@ -29,7 +29,13 @@ export class WindowController {
   private _isQuitting = false
   private _isCapturing = false
   private _hideDashboardFromCapture = true
-  private _hideDockIcon = false
+  private _hideDockIcon = true
+
+  private enforceWin32Taskbar(win: BrowserWindow | null, hide: boolean): void {
+    if (process.platform === 'win32' && win && !win.isDestroyed()) {
+      win.setSkipTaskbar(Boolean(hide))
+    }
+  }
 
   private pendingRegionPayload: { imageData: string; displayId: string; scaleFactor: number } | null =
     null
@@ -151,9 +157,7 @@ export class WindowController {
 
     this.overlayWindow = win
     this.applyOverlayLayering(win, alwaysOnTop)
-    if (process.platform === 'win32') {
-      win.setSkipTaskbar(this._hideDockIcon)
-    }
+    this.enforceWin32Taskbar(win, this._hideDockIcon)
     win.setContentProtection(true)
     win.setOpacity(this._savedOpacity)
 
@@ -161,31 +165,27 @@ export class WindowController {
       if (process.platform === 'win32' && !appIcon.isEmpty()) {
         win.setIcon(appIcon)
       }
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._hideDockIcon)
-      }
       win.showInactive()
       win.setContentProtection(true)
+      // Enforce after showInactive()/setIcon() so Windows 11 Explorer removes the taskbar tab reliably
+      this.enforceWin32Taskbar(win, this._isStealthHidden ? true : this._hideDockIcon)
     })
 
-    // Re-apply DWM content protection & topmost tier after Win32 restore/show/focus
+    // Re-apply DWM content protection, taskbar state & topmost tier after Win32 restore/show/focus
     win.on('show', () => {
       win.setContentProtection(true)
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._isStealthHidden ? true : this._hideDockIcon)
-      }
+      this.enforceWin32Taskbar(win, this._isStealthHidden ? true : this._hideDockIcon)
       if (this._alwaysOnTop) this.applyOverlayLayering(win, true)
     })
     win.on('restore', () => {
       win.setContentProtection(true)
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._isStealthHidden ? true : this._hideDockIcon)
-      }
+      this.enforceWin32Taskbar(win, this._isStealthHidden ? true : this._hideDockIcon)
       if (this._alwaysOnTop) this.applyOverlayLayering(win, true)
     })
     win.on('focus', () => {
       if (process.platform === 'win32') {
         win.setContentProtection(true)
+        this.enforceWin32Taskbar(win, this._isStealthHidden ? true : this._hideDockIcon)
       }
     })
 
@@ -315,14 +315,12 @@ export class WindowController {
       this.hideDashboard()
     } else {
       this._isStealthHidden = false
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._hideDockIcon)
-      }
       if (!win.isVisible()) win.showInactive()
       this.applyOverlayLayering(win, this._alwaysOnTop)
       win.setContentProtection(true)
       win.setIgnoreMouseEvents(this._isClickThrough, { forward: true })
       win.setOpacity(Math.max(0.15, this._savedOpacity))
+      this.enforceWin32Taskbar(win, this._hideDockIcon)
     }
     return this._isStealthHidden
   }
@@ -334,13 +332,11 @@ export class WindowController {
     if (win) {
       if (delta > 0 && this._isStealthHidden) {
         this._isStealthHidden = false
-        if (process.platform === 'win32') {
-          win.setSkipTaskbar(this._hideDockIcon)
-        }
         if (!win.isVisible()) win.showInactive()
         this.applyOverlayLayering(win, this._alwaysOnTop)
         win.setContentProtection(true)
         win.setIgnoreMouseEvents(this._isClickThrough, { forward: true })
+        this.enforceWin32Taskbar(win, this._hideDockIcon)
       }
       if (!this._isStealthHidden) {
         win.setOpacity(next)
@@ -353,12 +349,10 @@ export class WindowController {
     const existing = this.getDashboardWindow()
     if (existing) {
       existing.setContentProtection(this._hideDashboardFromCapture)
-      if (process.platform === 'win32') {
-        existing.setSkipTaskbar(this._hideDockIcon)
-      }
       if (existing.isMinimized()) existing.restore()
       existing.show()
       existing.focus()
+      this.enforceWin32Taskbar(existing, this._hideDockIcon)
       if (initialTab) existing.webContents.send('dashboard-navigate', initialTab)
       return existing
     }
@@ -385,34 +379,28 @@ export class WindowController {
     this.dashboardWindow = win
     // Protect Dashboard from Zoom/Meet/Teams screen capture by default
     win.setContentProtection(this._hideDashboardFromCapture)
-    if (process.platform === 'win32') {
-      win.setSkipTaskbar(this._hideDockIcon)
-    }
+    this.enforceWin32Taskbar(win, this._hideDockIcon)
 
     win.on('show', () => {
       win.setContentProtection(this._hideDashboardFromCapture)
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._hideDockIcon)
-      }
+      this.enforceWin32Taskbar(win, this._hideDockIcon)
     })
     win.on('restore', () => {
       win.setContentProtection(this._hideDashboardFromCapture)
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._hideDockIcon)
-      }
+      this.enforceWin32Taskbar(win, this._hideDockIcon)
     })
     win.on('focus', () => {
       if (process.platform === 'win32') {
         win.setContentProtection(this._hideDashboardFromCapture)
+        this.enforceWin32Taskbar(win, this._hideDockIcon)
       }
     })
 
     win.once('ready-to-show', () => {
       win.setContentProtection(this._hideDashboardFromCapture)
-      if (process.platform === 'win32') {
-        win.setSkipTaskbar(this._hideDockIcon)
-      }
       win.show()
+      // Enforce after show() so Windows 11 Explorer removes the taskbar tab reliably
+      this.enforceWin32Taskbar(win, this._hideDockIcon)
       if (initialTab) {
         win.webContents.send('dashboard-navigate', initialTab)
       }

@@ -53,7 +53,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   windowOpacity: 1.0,
   pauseThreshold: 1500,
   autoStart: false,
-  hideDockIcon: false,
+  hideDockIcon: true,
   hideDashboardFromCapture: true,
   autoHideDashboardOnStart: true,
   screenshotMode: 'region',
@@ -263,9 +263,17 @@ export class SettingsManager {
           else if (!openaiKeys.includes(k)) openaiKeys.push(k)
         }
 
+        // One-time migration: old installs persisted the legacy default hideDockIcon: false.
+        // Default existing installs to hidden-from-taskbar/dock once; future user toggles are preserved.
+        const needsHideDockMigration = savedSettings._hideDockIconDefaultV2 !== true
+        delete savedSettings._hideDockIconDefaultV2
+
         const loaded: AppSettings = {
           ...DEFAULT_SETTINGS,
           ...savedSettings,
+          hideDockIcon: needsHideDockMigration
+            ? true
+            : Boolean(savedSettings.hideDockIcon ?? DEFAULT_SETTINGS.hideDockIcon),
           groqApiKeys: groqKeys,
           geminiApiKeys: geminiKeys,
           openaiApiKeys: openaiKeys,
@@ -358,6 +366,9 @@ export class SettingsManager {
       delete settingsToSave.openaiApiKey
       delete settingsToSave.deepgramApiKey
       delete settingsToSave.customApiKey
+
+      // Mark v2 stealth taskbar default migration complete so explicit user toggles persist
+      settingsToSave._hideDockIconDefaultV2 = true
 
       fs.writeFileSync(this.settingsPath, JSON.stringify(settingsToSave, null, 2))
     } catch (error) {
